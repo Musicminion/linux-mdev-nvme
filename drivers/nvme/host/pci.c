@@ -958,7 +958,9 @@ static void nvme_unmap_data(struct request *req)
 		attrs |= DMA_ATTR_MMIO;
 	}
 
-	if (!blk_rq_dma_unmap(req, dma_dev, &iod->dma_state, iod->total_len,
+	/* (pre-mapped, see blk_dma_premap: nothing to unmap) */
+	if (!blk_rq_premapped(req) &&
+	    !blk_rq_dma_unmap(req, dma_dev, &iod->dma_state, iod->total_len,
 			      map)) {
 		if (nvme_pci_cmd_use_sgl(&iod->cmd))
 			nvme_free_sgls(req, &iod->cmd.common.dptr.sgl,
@@ -978,7 +980,7 @@ static bool nvme_pci_prp_save_mapping(struct request *req,
 	struct nvme_iod *iod = blk_mq_rq_to_pdu(req);
 
 	if (dma_use_iova(&iod->dma_state) || !dma_need_unmap(dma_dev) ||
-	    (iod->flags & IOD_DATA_P2P))
+	    (iod->flags & IOD_DATA_P2P) || blk_rq_premapped(req))
 		return true;
 
 	if (!iod->nr_dma_vecs) {
@@ -1025,6 +1027,17 @@ static void nvme_unmap_iter(struct request *req, struct blk_dma_iter *iter,
 	}
 }
 
+/* unmap the segment of the data that @iter mapped last */
+static void nvme_unmap_data_iter(struct request *req,
+				 struct blk_dma_iter *iter)
+{
+	struct nvme_iod *iod = blk_mq_rq_to_pdu(req);
+
+	/* (pre-mapped: nothing to unmap) */
+	if (!blk_rq_premapped(req))
+		nvme_unmap_iter(req, iter, &iod->dma_state);
+}
+
 static blk_status_t nvme_pci_setup_data_prp(struct request *req,
 		struct blk_dma_iter *iter)
 {
@@ -1036,7 +1049,7 @@ static blk_status_t nvme_pci_setup_data_prp(struct request *req,
 	__le64 *prp_list;
 
 	if (!nvme_pci_prp_save_mapping(req, nvmeq->dev->dev, iter)) {
-		nvme_unmap_iter(req, iter, &iod->dma_state);
+		nvme_unmap_data_iter(req, iter);
 		return iter->status;
 	}
 
@@ -1188,7 +1201,7 @@ static blk_status_t nvme_pci_setup_data_sgl(struct request *req,
 	sg_list = dma_pool_alloc(nvme_dma_pool(nvmeq, iod), GFP_ATOMIC,
 			&sgl_dma);
 	if (!sg_list) {
-		nvme_unmap_iter(req, iter, &iod->dma_state);
+		nvme_unmap_data_iter(req, iter);
 		return BLK_STS_RESOURCE;
 	}
 
@@ -1221,7 +1234,8 @@ static blk_status_t nvme_pci_setup_data_simple(struct request *req,
 
 	if (!use_sgl && !prp_possible)
 		return BLK_STS_AGAIN;
-	if (is_pci_p2pdma_page(bv.bv_page))
+	/* (pre-mapped pages: through the DMA iterator, see there) */
+	if (is_pci_p2pdma_page(bv.bv_page) || blk_rq_premapped(req))
 		return BLK_STS_AGAIN;
 
 	dma_addr = dma_map_bvec(nvmeq->dev->dev, &bv, rq_dma_dir(req), 0);
@@ -3186,6 +3200,8 @@ static bool nvme_pci_update_nr_queues(struct nvme_dev *dev)
 	if (!dev->ctrl.tagset) {
 		nvme_alloc_io_tag_set(&dev->ctrl, &dev->tagset, &nvme_mq_ops,
 				nvme_pci_nr_maps(dev), sizeof(struct nvme_iod));
+		/* (we map with blk_rq_dma_map_iter_start(): DMA pre-mapping) */
+		dev->tagset.dma_dev = dev->dev;
 		return true;
 	}
 
@@ -3827,6 +3843,8 @@ static int nvme_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (dev->online_queues > 1) {
 		nvme_alloc_io_tag_set(&dev->ctrl, &dev->tagset, &nvme_mq_ops,
 				nvme_pci_nr_maps(dev), sizeof(struct nvme_iod));
+		/* (we map with blk_rq_dma_map_iter_start(): DMA pre-mapping) */
+		dev->tagset.dma_dev = dev->dev;
 		nvme_dbbuf_set(dev);
 	}
 
