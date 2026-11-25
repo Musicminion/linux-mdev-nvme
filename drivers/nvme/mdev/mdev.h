@@ -64,6 +64,7 @@ struct nvme_ext_cmd_result {
 	u32 tag;	/* (guest sq id << 16) | guest command id */
 	u16 status;	/* NVMe status field, without the phase bit */
 	struct nvme_mdev_vctrl *vctrl;	/* whose command it was */
+	u64 t_fetch;	/* ns, when we took it from the guest */
 };
 
 #endif

@@ -20,6 +20,7 @@
 #include <linux/workqueue.h>
 #include <linux/timex.h>
 #include <linux/dmapool.h>
+#include <linux/u64_stats_sync.h>
 #include <linux/byteorder/generic.h>
 #ifdef CONFIG_NVME_MDEV_VFIO_HW_QUEUES
 #include "../host/nvme.h"
@@ -371,6 +372,16 @@ struct nvme_mdev_vctrl {
 	unsigned int arb_burst;
 	unsigned int inflight;		/* our commands on host queues */
 	bool io_hold;			/* take no commands (sched.c) */
+	u64 throttled;			/* commands we held back (sched.c) */
+	bool throttle_free;		/* the last check didn't apply */
+	u32 throttle_period;		/* the period of the last check */
+
+	/* LP's probe (sched.c): the latency of our commands, from the time
+	 * we take them from the guest to their completion
+	 */
+	struct u64_stats_sync lat_sync;
+	u64 lat_sum_ns;
+	u64 lat_cnt;
 
 	/* QoS (sched.c): LP's class, latency target, scheduler slot */
 	unsigned int qos;		/* NVME_MDEV_QOS_* */
@@ -439,6 +450,7 @@ struct mbio {
 	/* tag from the translation (user cid + user qid) */
 	u32 tag;
 	struct nvme_mdev_vctrl *vctrl;	/* whose command it is */
+	u64 t_fetch;			/* ns, when we took it from the guest */
 
 	/* result NVME status, written by the completion handler */
 	u16 status;
@@ -469,6 +481,7 @@ struct hw_mbio_queue {
 struct nvme_mdev_hw_iod {
 	u32 tag;			/* (guest sqid << 16) | guest cid */
 	struct nvme_mdev_vctrl *vctrl;	/* whose command it is */
+	u64 t_fetch;			/* ns, when we took it from the guest */
 	bool inuse;
 	unsigned int nr_lists;
 	struct nvme_ext_data_iter *iter;	/* released on completion */
@@ -510,12 +523,30 @@ struct nvme_mdev_sched_op {
 	u16 hqid;
 };
 
+#define NVME_MDEV_PROBE_RING	100
+
 struct nvme_mdev_sched_client {
 	struct nvme_mdev_vctrl *vctrl;	/* NULL: free slot */
 	struct nvme_mdev_poller *poller;
 	unsigned int epoch;		/* changes when the slot is reused */
 	u64 done_snap[MAX_VIRTUAL_QUEUES];
 	struct nvme_mdev_sched_op ops[MAX_VIRTUAL_QUEUES];
+
+	/*
+	 * Commands started in the current period: (period << 32) | count,
+	 * written only by the poller that serves the controller (throttling).
+	 */
+	atomic64_t started;
+	/* of them, those the throttling didn't apply to (off, no DDL I/O) */
+	atomic64_t free;
+
+	/* the probe: snapshots, this period so far, the last period */
+	u64 lat_sum_snap, lat_cnt_snap;
+	u64 per_lat_sum, per_lat_cnt;
+	u64 lat_avg_ns, lat_cnt;
+	u32 ring[NVME_MDEV_PROBE_RING];	/* 10 ms averages, ns */
+	unsigned int ring_pos;
+	u64 throttled_snap, throttled;	/* held back in the last period */
 };
 
 struct nvme_mdev_sched_unit;
@@ -541,6 +572,12 @@ struct nvme_mdev_sched {
 
 	u64 nr_binds;
 	u64 nr_unbinds;
+
+	/* throttling: who is DDL, and theta = omega / 1000 / j */
+	unsigned long ddl_mask;
+	u64 theta;			/* (omega << 16) | j */
+	u32 omega;			/* Omega * 1000 (LP: total_threshold) */
+	u32 dirty_period;		/* a class changed in this period */
 };
 #endif
 
@@ -653,7 +690,7 @@ void nvme_mdev_hctrl_hq_mark_lost(struct nvme_mdev_hctrl *hctrl, u16 qid);
 int nvme_mdev_hctrl_hq_submit(struct nvme_mdev_hctrl *hctrl,
 			      struct nvme_mdev_vctrl *vctrl,
 			      struct nvme_mdev_vns *vns,
-			      u16 qid, u32 tag,
+			      u16 qid, u32 tag, u64 t_fetch,
 			      struct nvme_command *cmd,
 			      struct nvme_ext_data_iter *datait);
 
@@ -681,9 +718,24 @@ void nvme_mdev_sched_vq_delete(struct nvme_mdev_vctrl *vctrl, u16 qid,
 void nvme_mdev_sched_poll(struct nvme_mdev_poller *p);
 void nvme_mdev_sched_poller_gone(struct nvme_mdev_poller *p);
 int nvme_mdev_sched_show(struct nvme_mdev_vctrl *vctrl, char *buf);
+void nvme_mdev_sched_set_qos(struct nvme_mdev_vctrl *vctrl, unsigned int qos);
+bool nvme_mdev_sched_throttled(struct nvme_mdev_vctrl *vctrl);
+void nvme_mdev_sched_started(struct nvme_mdev_vctrl *vctrl);
 #else
 static inline void nvme_mdev_sched_poll(struct nvme_mdev_poller *p) {}
 static inline void nvme_mdev_sched_poller_gone(struct nvme_mdev_poller *p) {}
+static inline void nvme_mdev_sched_set_qos(struct nvme_mdev_vctrl *vctrl,
+					   unsigned int qos)
+{
+	WRITE_ONCE(vctrl->qos, qos);
+}
+
+static inline bool nvme_mdev_sched_throttled(struct nvme_mdev_vctrl *vctrl)
+{
+	return false;
+}
+
+static inline void nvme_mdev_sched_started(struct nvme_mdev_vctrl *vctrl) {}
 #endif
 
 /* instance.c */

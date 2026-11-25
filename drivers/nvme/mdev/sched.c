@@ -35,6 +35,21 @@
  *    we didn't take them yet).
  * DDL VQs weigh the most (with 1, only if they had commands; LP-base
  * meant them to always, but never set their weight: they came last).
+ *
+ * Throttling (LP's "threshold"): within a period, a throughput (TPT,
+ * qos=0) controller takes a command from its guest only while it started
+ * at most theta times the commands of the slowest busy DDL controller,
+ * theta = Omega / j, j the TPT controllers that had I/O in the last
+ * period, Omega = total_threshold (negative: theta = 1 / (-Omega * j)).
+ * No DDL I/O in this period: no throttling.
+ *
+ * The probe (the paper's performance detector): every probe_interval ms
+ * the scheduler takes the mean latency of each controller's commands
+ * (from the time we take them from the guest to the completion), and
+ * per period.  If a DDL controller has a latency target (qos_val, us),
+ * Omega follows it (the paper's tenant-defined target): down by a
+ * quarter when the period's mean was above the target, up by an eighth
+ * (at most to total_threshold) when it was below 90% of it.
  */
 #include <linux/kernel.h>
 #include <linux/kthread.h>
@@ -65,6 +80,20 @@ static unsigned int sched_switch = 1;
 module_param(sched_switch, uint, 0644);
 MODULE_PARM_DESC(sched_switch,
 		 "Moving a VQ to another host queue: 0 = stop the controller's I/O until it drained (LP-base), 1 = seamless (LPNS paper)");
+
+static int total_threshold = 40;
+module_param(total_threshold, int, 0644);
+MODULE_PARM_DESC(total_threshold,
+		 "LP threshold Omega: a throughput (qos 0) controller starts at most Omega / (busy ones) times the commands of the slowest deadline (qos 2) one per period; negative: 1 / (-Omega * busy ones); 0: none while a deadline controller is busy (default 40)");
+
+static bool throttle = true;
+module_param(throttle, bool, 0644);
+MODULE_PARM_DESC(throttle, "LP command throttling (default on)");
+
+static unsigned int probe_interval = 10;
+module_param(probe_interval, uint, 0644);
+MODULE_PARM_DESC(probe_interval,
+		 "Interval of the latency probe in ms (LPNS, default 10)");
 
 static bool sched_rebind = true;
 module_param(sched_rebind, bool, 0644);
@@ -298,11 +327,24 @@ int nvme_mdev_sched_open(struct nvme_mdev_vctrl *vctrl)
 	}
 
 	memset(c->done_snap, 0, sizeof(c->done_snap));
+	atomic64_set(&c->started, 0);
+	atomic64_set(&c->free, 0);
+	c->lat_sum_snap = vctrl->lat_sum_ns;
+	c->lat_cnt_snap = vctrl->lat_cnt;
+	c->per_lat_sum = 0;
+	c->per_lat_cnt = 0;
+	c->lat_avg_ns = 0;
+	c->lat_cnt = 0;
+	memset(c->ring, 0, sizeof(c->ring));
+	c->throttled_snap = vctrl->throttled;
+	c->throttled = 0;
 	c->epoch++;
 	c->poller = vctrl->poller;
 	c->vctrl = vctrl;
 	vctrl->sched_id = c - s->clients;
 	vctrl->home_hq = home->qid;
+	if (READ_ONCE(vctrl->qos) == NVME_MDEV_QOS_DDL)
+		set_bit(vctrl->sched_id, &s->ddl_mask);
 	nvme_mdev_poller_add_hq(vctrl->poller, home->qid);
 	mutex_unlock(&s->mutex);
 	nvme_mdev_poller_unpark(vctrl->poller);
@@ -358,6 +400,7 @@ void nvme_mdev_sched_release(struct nvme_mdev_vctrl *vctrl)
 	}
 	spin_unlock(&s->lock);
 
+	clear_bit(vctrl->sched_id, &s->ddl_mask);
 	c->vctrl = NULL;
 	c->poller = NULL;
 	vctrl->sched_id = -1;
@@ -456,6 +499,234 @@ void nvme_mdev_sched_vq_delete(struct nvme_mdev_vctrl *vctrl, u16 qid,
 }
 
 /* ------------------------------------------------------------------ */
+/* throttling and the probe */
+
+static u32 nvme_mdev_sched_get(atomic64_t *ctr, u32 period)
+{
+	u64 v = atomic64_read(ctr);
+
+	return (u32)(v >> 32) == period ? (u32)v : 0;
+}
+
+/* Commands a client started in a period */
+static u32 nvme_mdev_sched_count(struct nvme_mdev_sched_client *c, u32 period)
+{
+	return nvme_mdev_sched_get(&c->started, period);
+}
+
+static void nvme_mdev_sched_inc(atomic64_t *ctr, u32 period)
+{
+	u64 v = atomic64_read(ctr);
+
+	if ((u32)(v >> 32) != period)
+		v = (u64)period << 32;
+	atomic64_set(ctr, v + 1);
+}
+
+/*
+ * A command was started (by the poller that serves @vctrl), after
+ * nvme_mdev_sched_throttled() let it: it counts in the period that check
+ * looked at
+ */
+void nvme_mdev_sched_started(struct nvme_mdev_vctrl *vctrl)
+{
+	struct nvme_mdev_sched *s = vctrl->hctrl->sched;
+	struct nvme_mdev_sched_client *c;
+	u32 period = vctrl->throttle_period;
+
+	if (vctrl->sched_id < 0)
+		return;
+	c = &s->clients[vctrl->sched_id];
+	nvme_mdev_sched_inc(&c->started, period);
+	if (vctrl->throttle_free)
+		nvme_mdev_sched_inc(&c->free, period);
+}
+
+/* The commands the slowest busy DDL controller started in a period */
+static u32 nvme_mdev_sched_ref(struct nvme_mdev_sched *s, u32 period)
+{
+	unsigned long mask = READ_ONCE(s->ddl_mask);
+	u32 ref = 0, n;
+	unsigned int i;
+
+	for_each_set_bit(i, &mask, NVME_MDEV_SCHED_MAX_CLIENTS) {
+		n = nvme_mdev_sched_count(&s->clients[i], period);
+		if (n && (!ref || n < ref))
+			ref = n;
+	}
+	return ref;
+}
+
+/* May the poller take another command of this controller now? */
+bool nvme_mdev_sched_throttled(struct nvme_mdev_vctrl *vctrl)
+{
+	struct nvme_mdev_sched *s = vctrl->hctrl->sched;
+	u32 period, ref, me;
+	u64 theta;
+
+	/* pairs with the release in nvme_mdev_sched_period(): its theta */
+	period = smp_load_acquire(&s->period);
+	vctrl->throttle_period = period;
+	/* (counted as free: the throttling doesn't apply) */
+	vctrl->throttle_free = true;
+	if (!READ_ONCE(throttle) || vctrl->sched_id < 0 ||
+	    READ_ONCE(vctrl->qos) != NVME_MDEV_QOS_TPT)
+		return false;
+
+	me = nvme_mdev_sched_count(&s->clients[vctrl->sched_id], period);
+	/* LP: no DDL I/O in this period yet, no limit */
+	ref = nvme_mdev_sched_ref(s, period);
+	if (!ref)
+		return false;
+	vctrl->throttle_free = false;
+	theta = READ_ONCE(s->theta);
+	/* me > theta * ref, theta = omega / 1000 / j */
+	return (u64)me * (theta & 0xffff) * 1000 > (u64)ref * (theta >> 16);
+}
+
+/* A controller's class changed: throttling sees it at once */
+void nvme_mdev_sched_set_qos(struct nvme_mdev_vctrl *vctrl, unsigned int qos)
+{
+	struct nvme_mdev_sched *s = vctrl->hctrl->sched;
+
+	mutex_lock(&s->mutex);
+	WRITE_ONCE(vctrl->qos, qos);
+	if (vctrl->sched_id >= 0) {
+		if (qos == NVME_MDEV_QOS_DDL)
+			set_bit(vctrl->sched_id, &s->ddl_mask);
+		else
+			clear_bit(vctrl->sched_id, &s->ddl_mask);
+		/* the throttling check of this period doesn't apply */
+		WRITE_ONCE(s->dirty_period, READ_ONCE(s->period));
+	}
+	mutex_unlock(&s->mutex);
+}
+
+/* Omega * 1000, from total_threshold */
+static u32 nvme_mdev_sched_omega_cfg(void)
+{
+	int t = clamp(READ_ONCE(total_threshold), -1000000, 1000000);
+
+	if (t > 0)
+		return t * 1000;
+	if (t < 0)
+		return max(1000 / -t, 1);
+	return 0;
+}
+
+/* The probe: the mean latency since the last time, for every client */
+static void nvme_mdev_sched_probe(struct nvme_mdev_sched *s)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&s->mutex);
+	for (i = 0; i < NVME_MDEV_SCHED_MAX_CLIENTS; i++) {
+		struct nvme_mdev_sched_client *c = &s->clients[i];
+		struct nvme_mdev_vctrl *vctrl = c->vctrl;
+		u64 sum, cnt, dsum, dcnt;
+		unsigned int start;
+
+		if (!vctrl)
+			continue;
+		do {
+			start = u64_stats_fetch_begin(&vctrl->lat_sync);
+			sum = vctrl->lat_sum_ns;
+			cnt = vctrl->lat_cnt;
+		} while (u64_stats_fetch_retry(&vctrl->lat_sync, start));
+
+		dsum = sum - c->lat_sum_snap;
+		dcnt = cnt - c->lat_cnt_snap;
+		c->lat_sum_snap = sum;
+		c->lat_cnt_snap = cnt;
+		c->per_lat_sum += dsum;
+		c->per_lat_cnt += dcnt;
+		c->ring[c->ring_pos] = dcnt ? min_t(u64, div64_u64(dsum, dcnt),
+						    U32_MAX) : 0;
+		c->ring_pos = (c->ring_pos + 1) % NVME_MDEV_PROBE_RING;
+	}
+}
+
+/*
+ * The end of a period: check what the throttling did (trace), the mean
+ * latencies, and follow the latency targets (s->mutex held)
+ */
+static void nvme_mdev_sched_close_period(struct nvme_mdev_sched *s, u32 period)
+{
+	u32 started[NVME_MDEV_SCHED_MAX_CLIENTS], free[NVME_MDEV_SCHED_MAX_CLIENTS];
+	u32 ref;
+	u64 theta = READ_ONCE(s->theta), worst = 0;
+	u32 cfg = nvme_mdev_sched_omega_cfg();
+	bool target = false, measured = false;
+	unsigned int i;
+
+	lockdep_assert_held(&s->mutex);
+
+	/*
+	 * Each client's count first, then the free ones, then the slowest
+	 * DDL one's: a command started later only makes the last two larger
+	 */
+	for (i = 0; i < NVME_MDEV_SCHED_MAX_CLIENTS; i++) {
+		started[i] = nvme_mdev_sched_count(&s->clients[i], period);
+		free[i] = nvme_mdev_sched_get(&s->clients[i].free, period);
+	}
+	ref = nvme_mdev_sched_ref(s, period);
+
+	nvme_mdev_sched_probe(s);
+
+	for (i = 0; i < NVME_MDEV_SCHED_MAX_CLIENTS; i++) {
+		struct nvme_mdev_sched_client *c = &s->clients[i];
+		struct nvme_mdev_vctrl *vctrl = c->vctrl;
+		unsigned int qos, us;
+		u64 t;
+
+		if (!vctrl)
+			continue;
+		qos = READ_ONCE(vctrl->qos);
+		us = READ_ONCE(vctrl->qos_val);
+
+		c->lat_avg_ns = c->per_lat_cnt ?
+			div64_u64(c->per_lat_sum, c->per_lat_cnt) : 0;
+		c->lat_cnt = c->per_lat_cnt;
+		c->per_lat_sum = 0;
+		c->per_lat_cnt = 0;
+		t = READ_ONCE(vctrl->throttled);
+		c->throttled = t - c->throttled_snap;
+		c->throttled_snap = t;
+
+		trace_nvme_mdev_sched_probe(s->hctrl->id, period, i, qos,
+					    c->lat_avg_ns, c->lat_cnt, us,
+					    started[i]);
+		if (qos == NVME_MDEV_QOS_TPT)
+			trace_nvme_mdev_sched_throttle(s->hctrl->id, period, i,
+						       started[i], free[i], ref,
+						       theta >> 16,
+						       theta & 0xffff,
+						       READ_ONCE(s->dirty_period) ==
+						       period,
+						       c->throttled);
+
+		if (qos == NVME_MDEV_QOS_DDL && us) {
+			target = true;
+			if (c->lat_cnt) {
+				measured = true;
+				/* latency / target, * 1000 */
+				worst = max(worst, div64_u64(c->lat_avg_ns, us));
+			}
+		}
+	}
+
+	if (!target) {
+		s->omega = cfg;
+	} else if (measured) {
+		if (worst > 1000)
+			s->omega = s->omega * 3 / 4;
+		else if (worst < 900)
+			s->omega += max(s->omega / 8, 1U);
+		s->omega = clamp(s->omega, min(cfg, 1U), cfg);
+	}
+}
+
+/* ------------------------------------------------------------------ */
 /* the scheduler */
 
 static int nvme_mdev_sched_unit_cmp(const void *a, const void *b)
@@ -543,21 +814,27 @@ static void nvme_mdev_sched_wake_pollers(struct nvme_mdev_sched *s)
 /* Weigh, sort and rebind all VQs (once per period) */
 static void nvme_mdev_sched_period(struct nvme_mdev_sched *s)
 {
-	unsigned int i, n = 0, want;
+	unsigned int i, n = 0, want, busy_tpt = 0;
+	unsigned long ddl_mask = 0;
 	bool queued = false;
+	u32 period;
 	u16 qid;
 
 	mutex_lock(&s->mutex);
-	s->period++;
+	period = s->period;
+	nvme_mdev_sched_close_period(s, period);
 
 	for (i = 0; i < NVME_MDEV_SCHED_MAX_CLIENTS; i++) {
 		struct nvme_mdev_sched_client *c = &s->clients[i];
 		struct nvme_mdev_vctrl *vctrl = c->vctrl;
 		unsigned int qos;
+		u64 completed = 0;
 
 		if (!vctrl)
 			continue;
 		qos = READ_ONCE(vctrl->qos);
+		if (qos == NVME_MDEV_QOS_DDL)
+			__set_bit(i, &ddl_mask);
 
 		for (qid = 1; qid < MAX_VIRTUAL_QUEUES; qid++) {
 			struct nvme_vsq *vsq = &vctrl->vsqs[qid];
@@ -567,6 +844,7 @@ static void nvme_mdev_sched_period(struct nvme_mdev_sched *s)
 			u16 size, backlog;
 
 			c->done_snap[qid] = done;
+			completed += delta;
 			if (!test_bit(qid, vctrl->vsq_en))
 				continue;
 
@@ -589,8 +867,17 @@ static void nvme_mdev_sched_period(struct nvme_mdev_sched *s)
 			u->want = false;
 			n++;
 		}
+		/* LP: the throughput controllers that had I/O */
+		if (qos == NVME_MDEV_QOS_TPT && completed)
+			busy_tpt++;
 	}
 	s->nr_units = n;
+
+	/* the next period: its theta first, then its number */
+	WRITE_ONCE(s->theta, ((u64)s->omega << 16) | max(busy_tpt, 1U));
+	WRITE_ONCE(s->ddl_mask, ddl_mask);
+	/* who sees the new period sees its theta (nvme_mdev_sched_throttled) */
+	smp_store_release(&s->period, period + 1);
 
 	sort(s->units, n, sizeof(*s->units), nvme_mdev_sched_unit_cmp, NULL);
 	want = min_t(unsigned int, n, s->nr_pool - s->nr_home);
@@ -603,7 +890,7 @@ static void nvme_mdev_sched_period(struct nvme_mdev_sched *s)
 		struct nvme_mdev_hw_queue *hq;
 
 		u->want = i < want;
-		trace_nvme_mdev_sched_vq(s->hctrl->id, s->period, u->client,
+		trace_nvme_mdev_sched_vq(s->hctrl->id, period, u->client,
 					 u->vqid, READ_ONCE(c->vctrl->qos),
 					 u->weight, i, u->want);
 		if (u->want || !sched_rebind)
@@ -626,9 +913,9 @@ static void nvme_mdev_sched_period(struct nvme_mdev_sched *s)
 		queued = true;
 	spin_unlock(&s->lock);
 
-	trace_nvme_mdev_sched_period(s->hctrl->id, s->period, n,
+	trace_nvme_mdev_sched_period(s->hctrl->id, period, n,
 				     s->nr_pool - s->nr_home, s->nr_binds,
-				     s->nr_unbinds);
+				     s->nr_unbinds, s->omega, max(busy_tpt, 1U));
 	if (queued)
 		nvme_mdev_sched_wake_pollers(s);
 	mutex_unlock(&s->mutex);
@@ -637,17 +924,27 @@ static void nvme_mdev_sched_period(struct nvme_mdev_sched *s)
 static int nvme_mdev_sched_thread(void *data)
 {
 	struct nvme_mdev_sched *s = data;
-	unsigned long next_period = jiffies;
+	unsigned long next_period = jiffies, next_probe = jiffies;
 
 	while (!kthread_should_stop()) {
-		long wait = (long)(next_period - jiffies);
+		long wait = (long)(min_t(long, next_period - jiffies,
+					 next_probe - jiffies));
 
 		if (wait > 0)
 			wait_event_interruptible_timeout(s->wq,
-				READ_ONCE(s->kick) || kthread_should_stop(),
-				wait);
+							 READ_ONCE(s->kick) ||
+							 kthread_should_stop(),
+							 wait);
 		if (kthread_should_stop())
 			break;
+
+		if (time_after_eq(jiffies, next_probe)) {
+			mutex_lock(&s->mutex);
+			nvme_mdev_sched_probe(s);
+			mutex_unlock(&s->mutex);
+			next_probe = jiffies +
+				msecs_to_jiffies(max(READ_ONCE(probe_interval), 1U));
+		}
 
 		if (time_after_eq(jiffies, next_period)) {
 			nvme_mdev_sched_period(s);
@@ -688,6 +985,8 @@ int nvme_mdev_sched_create(struct nvme_mdev_hctrl *hctrl)
 	if (!s)
 		return -ENOMEM;
 	s->hctrl = hctrl;
+	s->omega = nvme_mdev_sched_omega_cfg();
+	s->theta = ((u64)s->omega << 16) | 1;
 	mutex_init(&s->mutex);
 	spin_lock_init(&s->lock);
 	init_waitqueue_head(&s->wq);
@@ -770,10 +1069,18 @@ int nvme_mdev_sched_show(struct nvme_mdev_vctrl *vctrl, char *buf)
 	int len, i;
 
 	mutex_lock(&s->mutex);
-	len = sysfs_emit(buf, "client %d qos %u home %u period %u binds %llu unbinds %llu\n",
+	len = sysfs_emit(buf, "client %d qos %u home %u period %u binds %llu unbinds %llu omega %u j %llu\n",
 			 vctrl->sched_id, READ_ONCE(vctrl->qos),
 			 vctrl->home_hq, s->period, s->nr_binds,
-			 s->nr_unbinds);
+			 s->nr_unbinds, s->omega, s->theta & 0xffff);
+	if (vctrl->sched_id >= 0) {
+		struct nvme_mdev_sched_client *c = &s->clients[vctrl->sched_id];
+
+		len += sysfs_emit_at(buf, len,
+				     "lat_avg_ns %llu lat_cnt %llu throttled %llu started %u (last period)\n",
+				     c->lat_avg_ns, c->lat_cnt, c->throttled,
+				     nvme_mdev_sched_count(c, s->period - 1));
+	}
 	spin_lock(&s->lock);
 	for (i = s->nr_home; i < s->nr_pool && vctrl->sched_id >= 0; i++) {
 		hq = nvme_mdev_sched_hq(s, s->pool[i]);

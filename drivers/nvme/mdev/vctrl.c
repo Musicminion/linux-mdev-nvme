@@ -93,6 +93,7 @@ int nvme_mdev_vctrl_create(struct nvme_mdev_vctrl *vctrl,
 	vctrl->max_host_hw_queues = max_host_queues;
 	vctrl->sched_id = -1;
 	vctrl->qos = NVME_MDEV_QOS_TPT;
+	u64_stats_init(&vctrl->lat_sync);
 	vctrl->viommu.vctrl = vctrl;
 	xa_init(&vctrl->viommu.chunks);
 	spin_lock_init(&vctrl->viommu.unmap_lock);
