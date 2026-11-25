@@ -573,6 +573,9 @@ struct nvme_mdev_sched {
 	u64 nr_binds;
 	u64 nr_unbinds;
 
+	/* the polling thread of the throughput controllers (LPNS) */
+	struct nvme_mdev_poller *shared_poller;
+
 	/* throttling: who is DDL, and theta = omega / 1000 / j */
 	unsigned long ddl_mask;
 	u64 theta;			/* (omega << 16) | j */
@@ -754,6 +757,13 @@ bool nvme_mdev_io_is_poller(struct nvme_mdev_vctrl *vctrl);
 void nvme_mdev_poller_park(struct nvme_mdev_poller *p);
 void nvme_mdev_poller_unpark(struct nvme_mdev_poller *p);
 void nvme_mdev_poller_add_hq(struct nvme_mdev_poller *p, u16 hqid);
+struct nvme_mdev_poller *
+nvme_mdev_poller_create(struct nvme_mdev_hctrl *hctrl, unsigned int cpu,
+			unsigned int max_hqs);
+void nvme_mdev_poller_destroy(struct nvme_mdev_poller *p);
+unsigned int nvme_mdev_io_max_hqs(struct nvme_mdev_hctrl *hctrl);
+void nvme_mdev_io_move(struct nvme_mdev_vctrl *vctrl,
+		       struct nvme_mdev_poller *to);
 void nvme_mdev_poller_del_hq(struct nvme_mdev_poller *p, u16 hqid);
 
 /* mmio.c*/
