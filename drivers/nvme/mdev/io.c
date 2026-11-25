@@ -23,25 +23,19 @@ struct io_ctx {
 
 	struct nvme_command out;
 	struct nvme_ext_data_iter *kdatait;
-
-	ktime_t last_io_t;
-	ktime_t last_admin_poll_time;
-	unsigned int idle_timeout_ms;
-	unsigned int admin_poll_rate_ms;
-	unsigned int arb_burst;
 };
 
 /* Check if we need to read a command from the admin queue */
-static bool nvme_mdev_adm_needs_processing(struct io_ctx *ctx)
+static bool nvme_mdev_adm_needs_processing(struct nvme_mdev_vctrl *vctrl)
 {
-	if (!timeout(ctx->last_admin_poll_time,
-		     ctx->vctrl->now, ctx->admin_poll_rate_ms))
+	if (!timeout(vctrl->last_admin_poll_time, vctrl->now,
+		     admin_poll_rate_ms))
 		return false;
 
-	if (nvme_mdev_vsq_has_data(ctx->vctrl, &ctx->vctrl->vsqs[0]))
+	if (nvme_mdev_vsq_has_data(vctrl, &vctrl->vsqs[0]))
 		return true;
 
-	ctx->last_admin_poll_time = ctx->vctrl->now;
+	vctrl->last_admin_poll_time = vctrl->now;
 	return false;
 }
 
@@ -258,7 +252,8 @@ static int nvme_mdev_io_translate_cmd(struct io_ctx *ctx)
 /* process a user submission queue */
 static bool nvme_mdev_io_process_sq(struct io_ctx *ctx, u16 sqid)
 {
-	struct nvme_vsq *vsq = &ctx->vctrl->vsqs[sqid];
+	struct nvme_mdev_vctrl *vctrl = ctx->vctrl;
+	struct nvme_vsq *vsq = &vctrl->vsqs[sqid];
 	u16 ucid;
 	int ret;
 	unsigned long long c1, c2;
@@ -272,7 +267,7 @@ static bool nvme_mdev_io_process_sq(struct io_ctx *ctx, u16 sqid)
 		return false;
 
 	/* read the command */
-	if (!nvme_mdev_vsq_get_cmd(ctx->vctrl, vsq, &ctx->in_cmd))
+	if (!nvme_mdev_vsq_get_cmd(vctrl, vsq, &ctx->in_cmd))
 		return false;
 	ctx->in = &ctx->in_cmd;
 	ucid = le16_to_cpu(ctx->in->common.command_id);
@@ -280,15 +275,15 @@ static bool nvme_mdev_io_process_sq(struct io_ctx *ctx, u16 sqid)
 	/* translate the command */
 	ret = nvme_mdev_io_translate_cmd(ctx);
 	if (ret != -1) {
-		_DBG(ctx->vctrl,
+		_DBG(vctrl,
 		     "IOQ: QID %d CID %d FAILED: status 0x%x (translate)\n",
 		     sqid, ucid, ret);
-		nvme_mdev_vsq_cmd_done_io(ctx->vctrl, sqid, ucid, ret);
+		nvme_mdev_vsq_cmd_done_io(vctrl, sqid, ucid, ret);
 		return true;
 	}
 
 	/*passthrough*/
-	ret = nvme_mdev_hctrl_hq_submit(ctx->hctrl,
+	ret = nvme_mdev_hctrl_hq_submit(ctx->hctrl, vctrl,
 					ctx->ns,
 					vsq->hsq,
 					(((u32)vsq->qid) << 16) | ((u32)ucid),
@@ -297,176 +292,163 @@ static bool nvme_mdev_io_process_sq(struct io_ctx *ctx, u16 sqid)
 	if (ret) {
 		ret = nvme_mdev_translate_error(ret);
 
-		_DBG(ctx->vctrl,
+		_DBG(vctrl,
 		     "IOQ: QID %d CID %d FAILED: status 0x%x (host submit)\n",
 		     sqid, ucid, ret);
 
-		nvme_mdev_vsq_cmd_done_io(ctx->vctrl, sqid, ucid, ret);
+		nvme_mdev_vsq_cmd_done_io(vctrl, sqid, ucid, ret);
+	} else {
+		vctrl->inflight++;
 	}
 
 	c2 = nvme_mdev_cycles();
 
-	ctx->vctrl->perf.cmds_started++;
-	ctx->vctrl->perf.cycles_send_to_hw += (c2 - c1);
+	vctrl->perf.cmds_started++;
+	vctrl->perf.cycles_send_to_hw += (c2 - c1);
 
 	return true;
 }
 
-/* process a user completion queue */
-static void nvme_mdev_io_process_cq(struct io_ctx *ctx, u16 cqid)
+/*
+ * Process the completions of a host queue: they go to the controllers
+ * whose commands they were (all of them served by this poller).
+ * Returns the number of completions, or -1 if nothing is outstanding.
+ */
+static int nvme_mdev_io_process_hwq(struct nvme_mdev_poller *p, u16 hwq,
+				    ktime_t now)
 {
-	nvme_mdev_vcq_process(ctx->vctrl, cqid, true);
-}
-
-/* process hardware completion queue */
-static int nvme_mdev_io_process_hwq(struct io_ctx *ctx, u16 hwq)
-{
-	int n, i;
 	struct nvme_ext_cmd_result res[16];
-
 	unsigned long long c1, c2;
+	int n, i;
 
 	c1 = nvme_mdev_cycles();
 
-	/* process the completions from the hardware */
-	n = nvme_mdev_hctrl_hq_poll(ctx->hctrl, hwq, res, 16);
-	if (n == -1)
-		return -1;
+	n = nvme_mdev_hctrl_hq_poll(p->hctrl, hwq, res, 16);
+	if (n <= 0)
+		return n;
+
+	c2 = nvme_mdev_cycles();
 
 	for (i = 0; i < n; i++) {
+		struct nvme_mdev_vctrl *vctrl = res[i].vctrl;
 		u16 qid = res[i].tag >> 16;
 		u16 cid = res[i].tag & 0xFFFF;
 		u16 status = res[i].status;
 
+		/*
+		 * A command always goes to a host queue of the poller that
+		 * serves its controller: no one else writes its completion
+		 * queues.
+		 */
+		if (WARN_ON_ONCE(!vctrl || vctrl->poller != p))
+			continue;
+
 		if (status != 0)
-			_DBG(ctx->vctrl,
+			_DBG(vctrl,
 			     "IOQ: QID %d CID %d FAILED: status 0x%x (host response)\n",
 			     qid, cid, status);
 
-		nvme_mdev_vsq_cmd_done_io(ctx->vctrl, qid, cid, status);
-	}
+		vctrl->now = now;
+		nvme_mdev_vsq_cmd_done_io(vctrl, qid, cid, status);
 
-	if (n > 0) {
-		c2 = nvme_mdev_cycles();
-		ctx->vctrl->perf.cmds_complete += n;
-		ctx->vctrl->perf.cycles_receive_from_hw += (c2 - c1);
+		if (!WARN_ON_ONCE(!vctrl->inflight))
+			vctrl->inflight--;
+		vctrl->last_io_t = now;
+		vctrl->perf.cmds_complete++;
+		vctrl->perf.cycles_receive_from_hw += (c2 - c1) / n;
 	}
-
 	return n;
 }
 
-
-/* do polling till one of events stops it */
-static void nvme_mdev_io_polling_loop(struct io_ctx *ctx)
+static bool nvme_mdev_io_host_gone(struct nvme_mdev_vctrl *vctrl)
 {
-	struct nvme_mdev_vctrl *vctrl = ctx->vctrl;
-	u16 i, cqid, sqid, hsqcnt;
-	u16 hsqs[MAX_HOST_QUEUES];
-	bool idle = false;
+	/*
+	 * Nothing to wait for if the guest killed the controller, or
+	 * the host is resetting its controller (the outstanding
+	 * commands are completed as aborted once it is back).
+	 */
+	return nvme_mdev_vctrl_is_dead(vctrl) ||
+	       READ_ONCE(vctrl->hctrl->host_stopped);
+}
 
-	hsqcnt = nvme_mdev_vctrl_hqs_list(vctrl, hsqs);
-	ctx->arb_burst = 1 << ctx->vctrl->arb_burst_shift;
-
+/* A member starts polling (again) */
+static void nvme_mdev_io_member_start(struct nvme_mdev_vctrl *vctrl,
+				      ktime_t now)
+{
+	vctrl->arb_burst = 1 << vctrl->arb_burst_shift;
 	/* can't stop polling when shadow db not enabled */
-	ctx->idle_timeout_ms = vctrl->mmio.shadow_db_en ? poll_timeout_ms : 0;
-	ctx->admin_poll_rate_ms = admin_poll_rate_ms;
+	vctrl->idle_timeout_ms = vctrl->mmio.shadow_db_en ? poll_timeout_ms : 0;
+	vctrl->now = now;
+	vctrl->last_admin_poll_time = now;
+	vctrl->last_io_t = now;
+	vctrl->io_admin_pending = false;
+	vctrl->io_active = true;
+}
 
-	vctrl->now = ktime_get();
-	ctx->last_admin_poll_time = vctrl->now;
-	ctx->last_io_t = vctrl->now;
+/* Drain all the pending completion interrupts to the guest */
+static bool nvme_mdev_io_flush_irqs(struct nvme_mdev_vctrl *vctrl)
+{
+	bool flushed = false;
+	u16 cqid = 1;
 
-	/* main loop */
-	while (!kthread_should_park()) {
-		vctrl->now = ktime_get();
-
-		/* check if we have to exit to support admin polling */
-		if (!vctrl->mmio.shadow_db_supported)
-			if (nvme_mdev_adm_needs_processing(ctx))
-				break;
-
-		/* process the submission queues*/
-		sqid = 1;
-		for_each_set_bit_from(sqid, vctrl->vsq_en, MAX_VIRTUAL_QUEUES)
-			for (i = 0 ; i < ctx->arb_burst ; i++)
-				if (!nvme_mdev_io_process_sq(ctx, sqid))
-					break;
-
-		/* process the completions from the guest*/
-		cqid = 1;
-		for_each_set_bit_from(cqid, vctrl->vcq_en, MAX_VIRTUAL_QUEUES)
-			nvme_mdev_io_process_cq(ctx, cqid);
-
-		/* process the completions from the hardware*/
-		for (i = 0 ; i < hsqcnt ; i++)
-			if (nvme_mdev_io_process_hwq(ctx, hsqs[i]) > 0)
-				ctx->last_io_t = vctrl->now;
-
-		/* Check if we need to stop polling*/
-		if (ctx->idle_timeout_ms) {
-			if (timeout(ctx->last_io_t,
-				    vctrl->now, ctx->idle_timeout_ms)) {
-				idle = true;
-				break;
-			}
-		}
-		cond_resched();
-	}
-
-	/* Drain the host IO */
-	for (;;) {
-		bool pending_io = false;
-
-		vctrl->now = ktime_get();
-
-		/*
-		 * Nothing to wait for if the host is resetting its controller
-		 * (the outstanding commands are completed as aborted once it
-		 * is back).  A controller the guest killed waits like any
-		 * other: the device may still use the PRP lists, and the host
-		 * queues go to their next user once we free them.
-		 */
-		if (READ_ONCE(ctx->hctrl->host_stopped)) {
-			idle = false;
-			break;
-		}
-
-		for (i = 0; i < hsqcnt; i++) {
-			int n = nvme_mdev_io_process_hwq(ctx, hsqs[i]);
-
-			if (n != -1)
-				pending_io = true;
-			if (n > 0)
-				ctx->last_io_t = vctrl->now;
-		}
-
-		if (!pending_io)
-			break;
-
-		cond_resched();
-
-		if (!timeout(ctx->last_io_t, vctrl->now, io_timeout_ms))
-			continue;
-
-		_WARN(ctx->vctrl, "IO: skipping flush - host IO timeout\n");
-		idle = false;
-		break;
-	}
-
-	/* Drain all the pending completion interrupts to the guest*/
-	cqid = 1;
 	for_each_set_bit_from(cqid, vctrl->vcq_en, MAX_VIRTUAL_QUEUES)
 		if (nvme_mdev_vcq_flush(vctrl, cqid))
-			idle = false;
+			flushed = true;
+	return flushed;
+}
 
-	/* Park IO thread if IO is truly idle*/
-	if (idle) {
-		/* don't bother going idle if someone holds the vctrl
-		 * lock. It might try to park us, and thus
-		 * cause a deadlock
-		 */
-		if (!mutex_trylock(&vctrl->lock))
+/*
+ * The admin queue has commands and shadow doorbells aren't supported: we
+ * stopped taking I/O commands of this member; once its host I/O is done,
+ * run the admin commands (they may delete queues).
+ */
+static void nvme_mdev_io_member_admin(struct nvme_mdev_vctrl *vctrl,
+				      ktime_t now)
+{
+	if (vctrl->inflight && !nvme_mdev_io_host_gone(vctrl)) {
+		if (!timeout(vctrl->last_io_t, now, io_timeout_ms))
 			return;
+		_WARN(vctrl, "IO: skipping flush - host IO timeout\n");
+	}
 
+	nvme_mdev_io_flush_irqs(vctrl);
+
+	if (!mutex_trylock(&vctrl->lock))
+		return;
+	nvme_mdev_vcq_process(vctrl, 0, false);
+	nvme_mdev_adm_process_sq(vctrl);
+	mutex_unlock(&vctrl->lock);
+
+	/* start over: the commands may have changed our settings */
+	nvme_mdev_io_member_start(vctrl, now);
+}
+
+/* A member had no I/O for a while: let it sleep until a doorbell write */
+static void nvme_mdev_io_member_idle(struct nvme_mdev_vctrl *vctrl,
+				     ktime_t now)
+{
+	bool idle = true;
+	u16 sqid;
+
+	if (vctrl->inflight) {
+		/* the host I/O has to drain first */
+		if (nvme_mdev_io_host_gone(vctrl)) {
+			vctrl->last_io_t = now;
+		} else if (timeout(vctrl->last_io_t, now, io_timeout_ms)) {
+			_WARN(vctrl, "IO: skipping flush - host IO timeout\n");
+			vctrl->last_io_t = now;
+		}
+		return;
+	}
+
+	if (nvme_mdev_io_flush_irqs(vctrl))
+		idle = false;
+
+	/*
+	 * don't bother going idle if someone holds the vctrl lock: it might
+	 * try to park us, and thus cause a deadlock
+	 */
+	if (idle && mutex_trylock(&vctrl->lock)) {
 		sqid = 1;
 		for_each_set_bit_from(sqid, vctrl->vsq_en, MAX_VIRTUAL_QUEUES)
 			if (!nvme_mdev_vsq_suspend_io(vctrl, sqid)) {
@@ -475,92 +457,312 @@ static void nvme_mdev_io_polling_loop(struct io_ctx *ctx)
 			}
 
 		if (idle) {
-			/* sleep in nvme_mdev_io_polling_thread() until kicked */
-			_DBG(ctx->vctrl, "IO: going idle\n");
+			/* sleep in nvme_mdev_poller_thread() until kicked */
+			_DBG(vctrl, "IO: going idle\n");
 			WRITE_ONCE(vctrl->io_idle, true);
+			vctrl->io_active = false;
 		}
-
 		mutex_unlock(&vctrl->lock);
+	} else {
+		idle = false;
 	}
 
-	/* Admin poll for cases when shadow doorbell is not supported */
-	if (!vctrl->mmio.shadow_db_supported) {
-		if (mutex_trylock(&vctrl->lock)) {
-			nvme_mdev_vcq_process(vctrl, 0, false);
-			nvme_mdev_adm_process_sq(ctx->vctrl);
-			ctx->last_admin_poll_time = vctrl->now;
-			mutex_unlock(&ctx->vctrl->lock);
-		}
+	/* not now: another poll_timeout before we try again */
+	if (!idle)
+		vctrl->last_io_t = now;
+}
+
+/*
+ * We are asked to park: wait for the host I/O of the members, complete
+ * it to the guests and flush their interrupts.
+ */
+static void nvme_mdev_poller_drain(struct nvme_mdev_poller *p)
+{
+	struct nvme_mdev_vctrl *vctrl;
+	ktime_t last = ktime_get();
+	unsigned int i;
+
+	for (;;) {
+		ktime_t now = ktime_get();
+		bool pending = false;
+
+		list_for_each_entry(vctrl, &p->members, poll_link)
+			if (vctrl->inflight && !nvme_mdev_io_host_gone(vctrl))
+				pending = true;
+		if (!pending)
+			break;
+
+		for (i = 0; i < p->nr_hqs; i++)
+			if (nvme_mdev_io_process_hwq(p, p->hqs[i], now) > 0)
+				last = now;
+
+		cond_resched();
+
+		if (!timeout(last, now, io_timeout_ms))
+			continue;
+
+		list_for_each_entry(vctrl, &p->members, poll_link)
+			if (vctrl->inflight)
+				_WARN(vctrl,
+				      "IO: skipping flush - host IO timeout\n");
+		break;
+	}
+
+	list_for_each_entry(vctrl, &p->members, poll_link) {
+		if (vctrl->io_active)
+			nvme_mdev_io_flush_irqs(vctrl);
+		vctrl->io_active = false;
 	}
 }
 
-/* the main IO thread */
-static int nvme_mdev_io_polling_thread(void *data)
+/* Poll the members and our host queues until all are idle, or we park */
+static void nvme_mdev_poller_loop(struct nvme_mdev_poller *p,
+				  struct io_ctx *ctx)
 {
+	struct nvme_mdev_vctrl *vctrl;
+	unsigned int i;
+	u16 sqid, cqid;
+
+	while (!kthread_should_park()) {
+		ktime_t now = ktime_get();
+		bool busy = false;
+
+		list_for_each_entry(vctrl, &p->members, poll_link) {
+			if (!vctrl->io_active) {
+				if (READ_ONCE(vctrl->io_idle))
+					continue;
+				nvme_mdev_io_member_start(vctrl, now);
+			}
+			busy = true;
+			vctrl->now = now;
+
+			/* check if we have to stop for the admin queue */
+			if (!vctrl->mmio.shadow_db_supported &&
+			    !vctrl->io_admin_pending &&
+			    nvme_mdev_adm_needs_processing(vctrl))
+				vctrl->io_admin_pending = true;
+
+			/* process the submission queues */
+			if (!vctrl->io_admin_pending) {
+				ctx->vctrl = vctrl;
+				nvme_mdev_udata_iter_setup(&vctrl->viommu,
+							   &ctx->udatait);
+				sqid = 1;
+				for_each_set_bit_from(sqid, vctrl->vsq_en,
+						      MAX_VIRTUAL_QUEUES)
+					for (i = 0; i < vctrl->arb_burst; i++)
+						if (!nvme_mdev_io_process_sq(ctx,
+									     sqid))
+							break;
+			}
+
+			/* process the completions from the guest */
+			cqid = 1;
+			for_each_set_bit_from(cqid, vctrl->vcq_en,
+					      MAX_VIRTUAL_QUEUES)
+				nvme_mdev_vcq_process(vctrl, cqid, true);
+		}
+
+		/* process the completions from the hardware */
+		for (i = 0; i < p->nr_hqs; i++)
+			nvme_mdev_io_process_hwq(p, p->hqs[i], now);
+
+		/* the admin queue, and members that had nothing to do */
+		list_for_each_entry(vctrl, &p->members, poll_link) {
+			if (!vctrl->io_active)
+				continue;
+			if (vctrl->io_admin_pending)
+				nvme_mdev_io_member_admin(vctrl, now);
+			else if (vctrl->idle_timeout_ms &&
+				 timeout(vctrl->last_io_t, now,
+					 vctrl->idle_timeout_ms))
+				nvme_mdev_io_member_idle(vctrl, now);
+		}
+
+		if (!busy)
+			return;
+		cond_resched();
+	}
+
+	nvme_mdev_poller_drain(p);
+}
+
+static bool nvme_mdev_poller_has_work(struct nvme_mdev_poller *p)
+{
+	struct nvme_mdev_vctrl *vctrl;
+
+	list_for_each_entry(vctrl, &p->members, poll_link)
+		if (!READ_ONCE(vctrl->io_idle) || vctrl->io_active ||
+		    vctrl->inflight)
+			return true;
+	return false;
+}
+
+/* the I/O thread */
+static int nvme_mdev_poller_thread(void *data)
+{
+	struct nvme_mdev_poller *p = data;
 	struct io_ctx ctx;
 
-	if (kthread_should_stop())
-		return 0;
-
 	memset(&ctx, 0, sizeof(struct io_ctx));
-	ctx.vctrl = (struct nvme_mdev_vctrl *)data;
-	ctx.hctrl = ctx.vctrl->hctrl;
-	nvme_mdev_udata_iter_setup(&ctx.vctrl->viommu, &ctx.udatait);
-
-	_DBG(ctx.vctrl, "IO: iothread started\n");
+	ctx.hctrl = p->hctrl;
 
 	for (;;) {
-		if (kthread_should_park()) {
-			_DBG(ctx.vctrl, "IO: iothread parked\n");
+		if (kthread_should_park())
 			kthread_parkme();
-		}
 
 		if (kthread_should_stop())
 			break;
 
 		/*
 		 * Idle: sleep until a doorbell write kicks us (or we are parked
-		 * or stopped).  io_idle is only cleared under vctrl->lock.
+		 * or stopped).  io_idle is only cleared under the members'
+		 * locks, before they wake us.
 		 */
 		set_current_state(TASK_INTERRUPTIBLE);
-		if (READ_ONCE(ctx.vctrl->io_idle) && !kthread_should_park() &&
+		if (!nvme_mdev_poller_has_work(p) && !kthread_should_park() &&
 		    !kthread_should_stop()) {
 			schedule();
 			continue;
 		}
 		__set_current_state(TASK_RUNNING);
 
-		nvme_mdev_io_polling_loop(&ctx);
+		nvme_mdev_poller_loop(p, &ctx);
 	}
-
-	_DBG(ctx.vctrl, "IO: iothread stopped\n");
 	return 0;
 }
 
 /*
- * Undo nvme_mdev_io_pause(), and wake the thread up if it has work (it
+ * Park a poller: it finishes the host I/O of its members first.  Counted:
+ * it runs again when the last one who parked it lets it go.  Only ever
+ * from other threads: kthread_park() on itself leaves the "parked"
+ * completion signalled, and a later kthread_park() from another thread
+ * then returns before the thread actually parked.
+ */
+void nvme_mdev_poller_park(struct nvme_mdev_poller *p)
+{
+	mutex_lock(&p->park_lock);
+	if (p->park_count++ == 0)
+		kthread_park(p->task);
+	mutex_unlock(&p->park_lock);
+}
+
+void nvme_mdev_poller_unpark(struct nvme_mdev_poller *p)
+{
+	mutex_lock(&p->park_lock);
+	if (!WARN_ON(!p->park_count) && --p->park_count == 0)
+		kthread_unpark(p->task);
+	mutex_unlock(&p->park_lock);
+}
+
+/* Changing the host queue list: from the thread, or while it is parked */
+static void nvme_mdev_poller_assert_owned(struct nvme_mdev_poller *p)
+{
+	WARN_ON_ONCE(current != p->task && !READ_ONCE(p->park_count));
+}
+
+void nvme_mdev_poller_add_hq(struct nvme_mdev_poller *p, u16 hqid)
+{
+	unsigned int i;
+
+	nvme_mdev_poller_assert_owned(p);
+	for (i = 0; i < p->nr_hqs; i++)
+		if (p->hqs[i] == hqid)
+			return;
+	if (WARN_ON(p->nr_hqs == p->max_hqs))
+		return;
+	p->hqs[p->nr_hqs++] = hqid;
+}
+
+void nvme_mdev_poller_del_hq(struct nvme_mdev_poller *p, u16 hqid)
+{
+	unsigned int i;
+
+	nvme_mdev_poller_assert_owned(p);
+	for (i = 0; i < p->nr_hqs; i++)
+		if (p->hqs[i] == hqid) {
+			p->hqs[i] = p->hqs[--p->nr_hqs];
+			return;
+		}
+	WARN_ON(1);
+}
+
+static struct nvme_mdev_poller *
+nvme_mdev_poller_create(struct nvme_mdev_hctrl *hctrl, unsigned int cpu,
+			unsigned int max_hqs)
+{
+	struct nvme_mdev_poller *p;
+	int ret;
+
+	p = kzalloc_node(sizeof(*p), GFP_KERNEL, hctrl->node);
+	if (!p)
+		return ERR_PTR(-ENOMEM);
+
+	p->hqs = kcalloc_node(max_hqs, sizeof(*p->hqs), GFP_KERNEL,
+			      hctrl->node);
+	if (!p->hqs) {
+		ret = -ENOMEM;
+		goto err;
+	}
+	p->max_hqs = max_hqs;
+	p->hctrl = hctrl;
+	p->cpu = cpu;
+	INIT_LIST_HEAD(&p->members);
+	mutex_init(&p->park_lock);
+
+	/*TODOLATER: IO: Better thread name*/
+	p->task = kthread_create_on_node(nvme_mdev_poller_thread, p,
+					 hctrl->node, "nvme%d_poll_io",
+					 hctrl->id);
+	if (IS_ERR(p->task)) {
+		ret = PTR_ERR(p->task);
+		goto err;
+	}
+	kthread_bind(p->task, cpu);
+	return p;
+err:
+	kfree(p->hqs);
+	kfree(p);
+	return ERR_PTR(ret);
+}
+
+static void nvme_mdev_poller_destroy(struct nvme_mdev_poller *p)
+{
+	int ret;
+
+	WARN_ON(!list_empty(&p->members));
+	WARN_ON(p->nr_hqs);
+	ret = kthread_stop(p->task);
+	WARN_ON(ret);
+	mutex_destroy(&p->park_lock);
+	kfree(p->hqs);
+	kfree(p);
+}
+
+/* Are we the I/O thread of this controller? */
+bool nvme_mdev_io_is_poller(struct nvme_mdev_vctrl *vctrl)
+{
+	return vctrl->poller && current == vctrl->poller->task;
+}
+
+/*
+ * Undo nvme_mdev_io_pause(), and wake the thread up if we have work (it
  * goes back to sleep by itself if io_idle is still set).
- *
- * Only ever park/unpark the thread from other threads: kthread_park()
- * on itself leaves the "parked" completion signalled, and a later
- * kthread_park() from another thread then returns before the thread
- * actually parked (2019 parked itself when idle).  The I/O thread runs
- * nothing else while it is in here anyway.
  */
 void nvme_mdev_io_resume(struct nvme_mdev_vctrl *vctrl)
 {
 	lockdep_assert_held(&vctrl->lock);
 
-	if (!vctrl->iothread || current == vctrl->iothread ||
+	if (!vctrl->poller || nvme_mdev_io_is_poller(vctrl) ||
 	    vctrl->vctrl_paused)
 		return;
 
-	if (vctrl->iothread_parked) {
-		vctrl->iothread_parked = false;
-		kthread_unpark(vctrl->iothread);
+	if (vctrl->io_parked) {
+		vctrl->io_parked = false;
+		nvme_mdev_poller_unpark(vctrl->poller);
 	}
 	if (!READ_ONCE(vctrl->io_idle))
-		wake_up_process(vctrl->iothread);
+		wake_up_process(vctrl->poller->task);
 }
 
 /* Pause the IO thread (waits until it is parked) */
@@ -568,71 +770,84 @@ void nvme_mdev_io_pause(struct nvme_mdev_vctrl *vctrl)
 {
 	lockdep_assert_held(&vctrl->lock);
 
-	if (!vctrl->iothread || current == vctrl->iothread ||
-	    vctrl->iothread_parked)
+	if (!vctrl->poller || nvme_mdev_io_is_poller(vctrl) ||
+	    vctrl->io_parked)
 		return;
 
-	vctrl->iothread_parked = true;
-	kthread_park(vctrl->iothread);
+	vctrl->io_parked = true;
+	nvme_mdev_poller_park(vctrl->poller);
 }
 
-/* setup the main IO thread */
+/* setup the main IO thread: our own poller, with us as its member */
 int nvme_mdev_io_create(struct nvme_mdev_vctrl *vctrl, unsigned int cpu)
 {
-	/*TODOLATER: IO: Better thread name*/
-	char name[TASK_COMM_LEN];
+	struct nvme_mdev_poller *p;
 
 	_DBG(vctrl, "IO: creating the polling iothread\n");
 
-	if (WARN_ON(vctrl->iothread))
+	if (WARN_ON(vctrl->own_poller))
 		return -EINVAL;
 
-	snprintf(name, sizeof(name), "nvme%d_poll_io", vctrl->hctrl->id);
+	p = nvme_mdev_poller_create(vctrl->hctrl, cpu,
+				    max_t(unsigned int, MAX_HOST_QUEUES,
+					  vctrl->hctrl->nr_host_queues));
+	if (IS_ERR(p))
+		return PTR_ERR(p);
 
 	vctrl->iothread_cpu = cpu;
-	vctrl->iothread_parked = false;
+	vctrl->io_parked = false;
 	WRITE_ONCE(vctrl->io_idle, true);
+	vctrl->io_active = false;
+	vctrl->inflight = 0;
+	list_add_tail(&vctrl->poll_link, &p->members);
+	vctrl->own_poller = p;
+	vctrl->poller = p;
 
-	vctrl->iothread = kthread_create_on_node(nvme_mdev_io_polling_thread,
-						 vctrl,
-						 vctrl->hctrl->node,
-						 name);
-	if (IS_ERR(vctrl->iothread)) {
-		int ret = PTR_ERR(vctrl->iothread);
-
-		vctrl->iothread = NULL;
-		return ret;
-	}
-
-	kthread_bind(vctrl->iothread, cpu);
 	/* it goes to sleep right away: io_idle is set */
-	wake_up_process(vctrl->iothread);
+	wake_up_process(p->task);
 	return 0;
 }
 
-/* End the  main IO thread */
+/* End the main IO thread */
 void nvme_mdev_io_free(struct nvme_mdev_vctrl *vctrl)
 {
-	int ret;
+	struct nvme_mdev_poller *p = vctrl->own_poller;
 
 	_DBG(vctrl, "IO: destroying the polling iothread\n");
 
 	lockdep_assert_held(&vctrl->lock);
-	if (!vctrl->iothread)
+	if (!p)
 		return;
+	WARN_ON(vctrl->poller != p);
+
 	nvme_mdev_io_pause(vctrl);
-	ret = kthread_stop(vctrl->iothread);
-	WARN_ON(ret);
-	vctrl->iothread = NULL;
+	list_del_init(&vctrl->poll_link);
+	vctrl->poller = NULL;
+	vctrl->own_poller = NULL;
+	vctrl->io_parked = false;
+	nvme_mdev_poller_destroy(p);
+}
+
+/* Move the I/O thread to another CPU */
+void nvme_mdev_io_set_cpu(struct nvme_mdev_vctrl *vctrl, unsigned int cpu)
+{
+	lockdep_assert_held(&vctrl->lock);
+
+	vctrl->iothread_cpu = cpu;
+	if (!vctrl->poller)
+		return;
+	vctrl->poller->cpu = cpu;
+	set_cpus_allowed_ptr(vctrl->poller->task, cpumask_of(cpu));
 }
 
 /*
- * The I/O thread must not be working: parked, or idle (it doesn't touch
- * anything while io_idle is set, and that is only cleared under the lock).
+ * The I/O thread must not be working on us: parked, or we are idle (it
+ * doesn't touch us while io_idle is set, and that is only cleared under
+ * the lock), or we are the I/O thread.
  */
 void nvme_mdev_assert_io_not_running(struct nvme_mdev_vctrl *vctrl)
 {
-	if (WARN_ON(vctrl->iothread && current != vctrl->iothread &&
-		    !vctrl->iothread_parked && !READ_ONCE(vctrl->io_idle)))
+	if (WARN_ON(vctrl->poller && !nvme_mdev_io_is_poller(vctrl) &&
+		    !vctrl->io_parked && !READ_ONCE(vctrl->io_idle)))
 		nvme_mdev_io_pause(vctrl);
 }

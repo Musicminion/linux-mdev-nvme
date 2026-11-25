@@ -59,9 +59,11 @@ struct nvme_ext_data_iter {
 };
 
 /* Completion of a passed-through command, as reported by a host queue */
+struct nvme_mdev_vctrl;
 struct nvme_ext_cmd_result {
 	u32 tag;	/* (guest sq id << 16) | guest command id */
 	u16 status;	/* NVMe status field, without the phase bit */
+	struct nvme_mdev_vctrl *vctrl;	/* whose command it was */
 };
 
 #endif
