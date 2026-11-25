@@ -279,6 +279,26 @@ static unsigned int ext_queues;
 module_param_cb(ext_queues, &io_queue_count_ops, &ext_queues, 0644);
 MODULE_PARM_DESC(ext_queues,
 	"Number of IO queues reserved for an in-kernel user (nvme-mdev).");
+
+/* e.g. the disk the system runs from (the parameter name is LP's) */
+static char *ignore_pci_addr_for_mdev[16];
+static int nr_ignore_pci_addr_for_mdev;
+module_param_array(ignore_pci_addr_for_mdev, charp,
+		   &nr_ignore_pci_addr_for_mdev, 0444);
+MODULE_PARM_DESC(ignore_pci_addr_for_mdev,
+		 "PCI addresses of controllers that reserve no ext_queues (e.g. 0000:01:00.0)");
+
+/* the ext_queues of this controller */
+static unsigned int nvme_ext_queues_param(struct pci_dev *pdev)
+{
+	int i;
+
+	for (i = 0; i < nr_ignore_pci_addr_for_mdev; i++)
+		if (ignore_pci_addr_for_mdev[i] &&
+		    !strcmp(pci_name(pdev), ignore_pci_addr_for_mdev[i]))
+			return 0;
+	return ext_queues;
+}
 #endif
 
 static bool noacpi;
@@ -3021,7 +3041,7 @@ static int nvme_setup_io_queues(struct nvme_dev *dev)
 	dev->nr_write_queues = write_queues;
 	dev->nr_poll_queues = poll_queues;
 #ifdef CONFIG_NVME_PCI_EXT_QUEUES
-	dev->nr_ext_queues = ext_queues;
+	dev->nr_ext_queues = nvme_ext_queues_param(pdev);
 #endif
 
 	if (dev->ctrl.tagset) {
@@ -3917,7 +3937,7 @@ static struct nvme_dev *nvme_pci_alloc_dev(struct pci_dev *pdev,
 	dev->nr_write_queues = write_queues;
 	dev->nr_poll_queues = poll_queues;
 #ifdef CONFIG_NVME_PCI_EXT_QUEUES
-	dev->nr_ext_queues = ext_queues;
+	dev->nr_ext_queues = nvme_ext_queues_param(pdev);
 #endif
 	dev->nr_allocated_queues = nvme_max_io_queues(dev) + 1;
 	dev->queues = kcalloc_node(dev->nr_allocated_queues,
