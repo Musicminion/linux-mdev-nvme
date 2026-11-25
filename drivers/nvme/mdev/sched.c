@@ -36,6 +36,13 @@
  * DDL VQs weigh the most (with 1, only if they had commands; LP-base
  * meant them to always, but never set their weight: they came last).
  *
+ * Polling threads (ivm_shared_poll, LPNS): the throughput and latency
+ * controllers (qos 0, 1) share one polling thread, which can drive the
+ * whole SSD; each latency-predictable one (qos 2) has its own.  Decided
+ * when the device is opened.  The 1-N queues of the shared thread are
+ * shared by its controllers when there are more of them than 1-N
+ * queues.
+ *
  * Throttling (LP's "threshold"): within a period, a throughput (TPT,
  * qos=0) controller takes a command from its guest only while it started
  * at most theta times the commands of the slowest busy DDL controller,
@@ -94,6 +101,11 @@ static unsigned int probe_interval = 10;
 module_param(probe_interval, uint, 0644);
 MODULE_PARM_DESC(probe_interval,
 		 "Interval of the latency probe in ms (LPNS, default 10)");
+
+static bool ivm_shared_poll = true;
+module_param(ivm_shared_poll, bool, 0644);
+MODULE_PARM_DESC(ivm_shared_poll,
+		 "One polling thread for all throughput/latency (qos 0, 1) controllers of a host controller, from their next open (LPNS, default on)");
 
 static bool sched_rebind = true;
 module_param(sched_rebind, bool, 0644);
@@ -290,12 +302,32 @@ int nvme_mdev_sched_open(struct nvme_mdev_vctrl *vctrl)
 	struct nvme_mdev_sched *s = vctrl->hctrl->sched;
 	struct nvme_mdev_sched_client *c = NULL;
 	struct nvme_mdev_hw_queue *home = NULL, *hq;
+	struct nvme_mdev_poller *p;
+	bool shared;
 	unsigned int i;
 
 	lockdep_assert_held(&vctrl->lock);
 
+	/* our polling thread until we are closed */
+	shared = READ_ONCE(ivm_shared_poll) &&
+		 READ_ONCE(vctrl->qos) != NVME_MDEV_QOS_DDL;
+	mutex_lock(&s->mutex);
+	if (shared && !s->shared_poller) {
+		p = nvme_mdev_poller_create(s->hctrl, vctrl->iothread_cpu,
+					    s->nr_pool);
+		if (IS_ERR(p)) {
+			mutex_unlock(&s->mutex);
+			return PTR_ERR(p);
+		}
+		wake_up_process(p->task);
+		s->shared_poller = p;
+	}
+	p = shared ? s->shared_poller : vctrl->own_poller;
+	mutex_unlock(&s->mutex);
+	nvme_mdev_io_move(vctrl, p);
+
 	/* the poller's host queue list changes */
-	nvme_mdev_poller_park(vctrl->poller);
+	nvme_mdev_poller_park(p);
 	mutex_lock(&s->mutex);
 	for (i = 0; i < NVME_MDEV_SCHED_MAX_CLIENTS; i++)
 		if (!s->clients[i].vctrl) {
@@ -303,7 +335,10 @@ int nvme_mdev_sched_open(struct nvme_mdev_vctrl *vctrl)
 			break;
 		}
 
-	/* a home queue nobody uses */
+	/*
+	 * A home queue nobody uses, or (the shared poller) the one of the
+	 * shared poller with the fewest users
+	 */
 	spin_lock(&s->lock);
 	for (i = 0; i < s->nr_pool && c; i++) {
 		hq = nvme_mdev_sched_hq(s, s->pool[i]);
@@ -312,15 +347,27 @@ int nvme_mdev_sched_open(struct nvme_mdev_vctrl *vctrl)
 			break;
 		}
 	}
+	for (i = 0; i < s->nr_pool && c && !home && shared; i++) {
+		hq = nvme_mdev_sched_hq(s, s->pool[i]);
+		if (!hq->one2one && hq->owner == p &&
+		    (!home || hq->users < home->users))
+			home = hq;
+	}
 	if (home) {
-		home->users = 1;
-		home->owner = vctrl->poller;
+		if (home->draining) {
+			/* it was given up, and isn't empty yet: keep it */
+			home->draining = false;
+			p->nr_draining--;
+		}
+		home->users++;
+		home->owner = p;
 	}
 	spin_unlock(&s->lock);
 
 	if (!home) {
 		mutex_unlock(&s->mutex);
-		nvme_mdev_poller_unpark(vctrl->poller);
+		nvme_mdev_poller_unpark(p);
+		nvme_mdev_io_move(vctrl, vctrl->own_poller);
 		_INFO(vctrl, "no free home queue (mdev_device_num=%u)\n",
 		      s->nr_home);
 		return -EBUSY;
@@ -345,12 +392,13 @@ int nvme_mdev_sched_open(struct nvme_mdev_vctrl *vctrl)
 	vctrl->home_hq = home->qid;
 	if (READ_ONCE(vctrl->qos) == NVME_MDEV_QOS_DDL)
 		set_bit(vctrl->sched_id, &s->ddl_mask);
-	nvme_mdev_poller_add_hq(vctrl->poller, home->qid);
+	nvme_mdev_poller_add_hq(p, home->qid);
 	mutex_unlock(&s->mutex);
-	nvme_mdev_poller_unpark(vctrl->poller);
+	nvme_mdev_poller_unpark(p);
 
-	_INFO(vctrl, "LP: client %d, qos %u, home queue %u\n",
-	      vctrl->sched_id, vctrl->qos, home->qid);
+	_INFO(vctrl, "LP: client %d, qos %u, home queue %u (%u users), %s polling thread\n",
+	      vctrl->sched_id, vctrl->qos, home->qid, home->users,
+	      shared ? "shared" : "own");
 	return 0;
 }
 
@@ -407,6 +455,9 @@ void nvme_mdev_sched_release(struct nvme_mdev_vctrl *vctrl)
 	vctrl->home_hq = 0;
 	mutex_unlock(&s->mutex);
 	nvme_mdev_poller_unpark(p);
+
+	/* back to our own polling thread */
+	nvme_mdev_io_move(vctrl, vctrl->own_poller);
 }
 
 /*
@@ -1053,6 +1104,10 @@ void nvme_mdev_sched_destroy(struct nvme_mdev_hctrl *hctrl)
 	if (!s)
 		return;
 	kthread_stop(s->task);
+	if (s->shared_poller) {
+		nvme_mdev_poller_park(s->shared_poller);
+		nvme_mdev_poller_destroy(s->shared_poller);
+	}
 	while (s->nr_pool)
 		nvme_mdev_hctrl_hq_free(hctrl, s->pool[--s->nr_pool]);
 	hctrl->sched = NULL;
@@ -1069,10 +1124,11 @@ int nvme_mdev_sched_show(struct nvme_mdev_vctrl *vctrl, char *buf)
 	int len, i;
 
 	mutex_lock(&s->mutex);
-	len = sysfs_emit(buf, "client %d qos %u home %u period %u binds %llu unbinds %llu omega %u j %llu\n",
+	len = sysfs_emit(buf, "client %d qos %u home %u period %u binds %llu unbinds %llu omega %u j %llu poller %s\n",
 			 vctrl->sched_id, READ_ONCE(vctrl->qos),
 			 vctrl->home_hq, s->period, s->nr_binds,
-			 s->nr_unbinds, s->omega, s->theta & 0xffff);
+			 s->nr_unbinds, s->omega, s->theta & 0xffff,
+			 vctrl->poller == s->shared_poller ? "shared" : "own");
 	if (vctrl->sched_id >= 0) {
 		struct nvme_mdev_sched_client *c = &s->clients[vctrl->sched_id];
 

@@ -716,7 +716,7 @@ void nvme_mdev_poller_del_hq(struct nvme_mdev_poller *p, u16 hqid)
 }
 
 /* how many host queues a poller may have to poll */
-static unsigned int nvme_mdev_io_max_hqs(struct nvme_mdev_hctrl *hctrl)
+unsigned int nvme_mdev_io_max_hqs(struct nvme_mdev_hctrl *hctrl)
 {
 #ifdef CONFIG_NVME_MDEV_VFIO_HW_QUEUES
 	return hctrl->sched->nr_pool;
@@ -725,7 +725,7 @@ static unsigned int nvme_mdev_io_max_hqs(struct nvme_mdev_hctrl *hctrl)
 #endif
 }
 
-static struct nvme_mdev_poller *
+struct nvme_mdev_poller *
 nvme_mdev_poller_create(struct nvme_mdev_hctrl *hctrl, unsigned int cpu,
 			unsigned int max_hqs)
 {
@@ -765,7 +765,7 @@ err:
 	return ERR_PTR(ret);
 }
 
-static void nvme_mdev_poller_destroy(struct nvme_mdev_poller *p)
+void nvme_mdev_poller_destroy(struct nvme_mdev_poller *p)
 {
 	int ret;
 
@@ -777,6 +777,34 @@ static void nvme_mdev_poller_destroy(struct nvme_mdev_poller *p)
 	mutex_destroy(&p->park_lock);
 	kfree(p->hqs);
 	kfree(p);
+}
+
+/*
+ * Move a controller to another poller (it has no host I/O in flight).
+ * Our park reference, if we hold one, moves along.
+ */
+void nvme_mdev_io_move(struct nvme_mdev_vctrl *vctrl,
+		       struct nvme_mdev_poller *to)
+{
+	struct nvme_mdev_poller *from = vctrl->poller;
+
+	lockdep_assert_held(&vctrl->lock);
+	if (from == to)
+		return;
+
+	nvme_mdev_poller_park(from);
+	nvme_mdev_poller_park(to);
+	WARN_ON(vctrl->inflight);
+	if (vctrl->io_parked) {
+		nvme_mdev_poller_unpark(from);
+		nvme_mdev_poller_park(to);
+	}
+	list_del(&vctrl->poll_link);
+	vctrl->io_active = false;
+	list_add_tail(&vctrl->poll_link, &to->members);
+	vctrl->poller = to;
+	nvme_mdev_poller_unpark(to);
+	nvme_mdev_poller_unpark(from);
 }
 
 /* Are we the I/O thread of this controller? */
@@ -875,8 +903,13 @@ void nvme_mdev_io_set_cpu(struct nvme_mdev_vctrl *vctrl, unsigned int cpu)
 	vctrl->iothread_cpu = cpu;
 	if (!vctrl->poller)
 		return;
+	/* (a shared poller moves for all of its controllers) */
 	vctrl->poller->cpu = cpu;
 	set_cpus_allowed_ptr(vctrl->poller->task, cpumask_of(cpu));
+	if (vctrl->own_poller && vctrl->own_poller != vctrl->poller) {
+		vctrl->own_poller->cpu = cpu;
+		set_cpus_allowed_ptr(vctrl->own_poller->task, cpumask_of(cpu));
+	}
 }
 
 /*
