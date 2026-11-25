@@ -83,10 +83,16 @@ int nvme_mdev_vctrl_create(struct nvme_mdev_vctrl *vctrl,
 {
 	int ret;
 
+#ifdef CONFIG_NVME_MDEV_VFIO_HW_QUEUES
+	/* LP queue pool: one scheduler slot, whatever the type says */
+	max_host_queues = 1;
+#endif
 	/* Basic init */
 	vctrl->hctrl = hctrl;
 	vctrl->mdev = mdev;
 	vctrl->max_host_hw_queues = max_host_queues;
+	vctrl->sched_id = -1;
+	vctrl->qos = NVME_MDEV_QOS_TPT;
 	vctrl->viommu.vctrl = vctrl;
 	xa_init(&vctrl->viommu.chunks);
 	spin_lock_init(&vctrl->viommu.unmap_lock);
@@ -225,7 +231,7 @@ void nvme_mdev_vctrl_host_restart(struct nvme_mdev_vctrl *vctrl)
 	list_for_each_entry(hq, &vctrl->host_hw_queues, link)
 		nvme_mdev_hctrl_hq_mark_lost(vctrl->hctrl, hq->hqid);
 	/* the I/O thread has to run to deliver the aborts */
-	if (!list_empty(&vctrl->host_hw_queues))
+	if (vctrl->inflight)
 		WRITE_ONCE(vctrl->io_idle, false);
 	mutex_unlock(&vctrl->lock);
 }
@@ -256,6 +262,12 @@ int nvme_mdev_vctrl_open(struct nvme_mdev_vctrl *vctrl)
 #endif
 	nvme_mdev_viommu_init(&vctrl->viommu, &vctrl->vdev, dma_dev);
 
+#ifdef CONFIG_NVME_MDEV_VFIO_HW_QUEUES
+	/* a home queue from the pool (sched.c) */
+	ret = nvme_mdev_sched_open(vctrl);
+	if (ret)
+		goto out;
+#endif
 	nvme_mdev_mmio_open(vctrl);
 	vctrl->inuse = true;
 
@@ -279,6 +291,9 @@ void nvme_mdev_vctrl_release(struct nvme_mdev_vctrl *vctrl)
 	 */
 	__nvme_mdev_vctrl_reset(vctrl, false);
 	nvme_mdev_irqs_reset(vctrl);
+#ifdef CONFIG_NVME_MDEV_VFIO_HW_QUEUES
+	nvme_mdev_sched_release(vctrl);
+#endif
 
 	/* Remove the guest DMA mappings - new user that will open the
 	 * device might be a different guest
@@ -427,8 +442,25 @@ void nvme_mdev_vctrl_region_disable_mmap(struct nvme_mdev_vctrl *vctrl,
 	region->mmap_ops = NULL;
 }
 
+#ifdef CONFIG_NVME_MDEV_VFIO_HW_QUEUES
+/* The host queue for a new VQ: from the pool (sched.c) */
+int nvme_mdev_vctrl_hq_alloc(struct nvme_mdev_vctrl *vctrl, u16 qid)
+{
+	lockdep_assert_held(&vctrl->lock);
+	nvme_mdev_assert_io_not_running(vctrl);
+	return nvme_mdev_sched_vq_create(vctrl, qid);
+}
+
+/* A VQ is deleted */
+void nvme_mdev_vctrl_hq_free(struct nvme_mdev_vctrl *vctrl, u16 qid, u16 hqid)
+{
+	lockdep_assert_held(&vctrl->lock);
+	nvme_mdev_assert_io_not_running(vctrl);
+	nvme_mdev_sched_vq_delete(vctrl, qid, hqid);
+}
+#else
 /* Allocate a host IO queue */
-int nvme_mdev_vctrl_hq_alloc(struct nvme_mdev_vctrl *vctrl)
+int nvme_mdev_vctrl_hq_alloc(struct nvme_mdev_vctrl *vctrl, u16 qid)
 {
 	struct nvme_mdev_hq *hq = NULL, *tmp;
 	int hwqcount = 0, ret;
@@ -465,7 +497,7 @@ int nvme_mdev_vctrl_hq_alloc(struct nvme_mdev_vctrl *vctrl)
 }
 
 /* Free a host IO queue */
-void nvme_mdev_vctrl_hq_free(struct nvme_mdev_vctrl *vctrl, u16 hqid)
+void nvme_mdev_vctrl_hq_free(struct nvme_mdev_vctrl *vctrl, u16 qid, u16 hqid)
 {
 	struct nvme_mdev_hq *hq;
 
@@ -485,6 +517,7 @@ void nvme_mdev_vctrl_hq_free(struct nvme_mdev_vctrl *vctrl, u16 hqid)
 		}
 	WARN_ON(1);
 }
+#endif
 
 /*
  * VFIO dma_unmap callback: drop our pins on [iova, iova + size) before

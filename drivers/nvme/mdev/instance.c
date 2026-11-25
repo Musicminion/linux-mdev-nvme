@@ -668,6 +668,83 @@ static ssize_t shadow_doorbell_show(struct device *dev,
 }
 static DEVICE_ATTR_RW(shadow_doorbell);
 
+/*
+ * LP's QoS class: 0 = throughput (throttled), 1 = latency, 2 = deadline
+ * (latency-predictable).  Takes effect for throttling and host queue
+ * scheduling at once.
+ */
+static ssize_t qos_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct nvme_mdev_vctrl *vctrl = dev_to_vctrl(dev);
+	unsigned int val;
+	int ret;
+
+	if (!vctrl)
+		return -ENODEV;
+	ret = kstrtouint(buf, 10, &val);
+	if (ret)
+		return ret;
+	if (val > NVME_MDEV_QOS_DDL)
+		return -EINVAL;
+	WRITE_ONCE(vctrl->qos, val);
+	return count;
+}
+
+static ssize_t qos_show(struct device *dev, struct device_attribute *attr,
+			char *buf)
+{
+	struct nvme_mdev_vctrl *vctrl = dev_to_vctrl(dev);
+
+	if (!vctrl)
+		return -ENODEV;
+	return sysfs_emit(buf, "%u\n", READ_ONCE(vctrl->qos));
+}
+static DEVICE_ATTR_RW(qos);
+
+/* LP's qos_val: the latency target of a deadline controller, in us */
+static ssize_t qos_val_store(struct device *dev,
+			     struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct nvme_mdev_vctrl *vctrl = dev_to_vctrl(dev);
+	unsigned int val;
+	int ret;
+
+	if (!vctrl)
+		return -ENODEV;
+	ret = kstrtouint(buf, 10, &val);
+	if (ret)
+		return ret;
+	WRITE_ONCE(vctrl->qos_val, val);
+	return count;
+}
+
+static ssize_t qos_val_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct nvme_mdev_vctrl *vctrl = dev_to_vctrl(dev);
+
+	if (!vctrl)
+		return -ENODEV;
+	return sysfs_emit(buf, "%u\n", READ_ONCE(vctrl->qos_val));
+}
+static DEVICE_ATTR_RW(qos_val);
+
+#ifdef CONFIG_NVME_MDEV_VFIO_HW_QUEUES
+/* what the host queue scheduler does with us */
+static ssize_t qos_stats_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct nvme_mdev_vctrl *vctrl = dev_to_vctrl(dev);
+
+	if (!vctrl)
+		return -ENODEV;
+	return nvme_mdev_sched_show(vctrl, buf);
+}
+static DEVICE_ATTR_RO(qos_stats);
+#endif
+
 static struct attribute *nvme_mdev_dev_ns_atttributes[] = {
 	&dev_attr_add_namespace.attr,
 	&dev_attr_remove_namespace.attr,
@@ -678,6 +755,11 @@ static struct attribute *nvme_mdev_dev_ns_atttributes[] = {
 static struct attribute *nvme_mdev_dev_settings_atttributes[] = {
 	&dev_attr_iothread_cpu.attr,
 	&dev_attr_shadow_doorbell.attr,
+	&dev_attr_qos.attr,
+	&dev_attr_qos_val.attr,
+#ifdef CONFIG_NVME_MDEV_VFIO_HW_QUEUES
+	&dev_attr_qos_stats.attr,
+#endif
 	NULL
 };
 

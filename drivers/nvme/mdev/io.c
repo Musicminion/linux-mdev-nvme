@@ -332,12 +332,15 @@ static int nvme_mdev_io_process_hwq(struct nvme_mdev_poller *p, u16 hwq,
 		u16 cid = res[i].tag & 0xFFFF;
 		u16 status = res[i].status;
 
+		/* the device was closed before the command completed */
+		if (!vctrl)
+			continue;
 		/*
 		 * A command always goes to a host queue of the poller that
 		 * serves its controller: no one else writes its completion
 		 * queues.
 		 */
-		if (WARN_ON_ONCE(!vctrl || vctrl->poller != p))
+		if (WARN_ON_ONCE(vctrl->poller != p))
 			continue;
 
 		if (status != 0)
@@ -524,6 +527,9 @@ static void nvme_mdev_poller_loop(struct nvme_mdev_poller *p,
 		ktime_t now = ktime_get();
 		bool busy = false;
 
+		/* requests of the host queue scheduler (sched.c) */
+		nvme_mdev_sched_poll(p);
+
 		list_for_each_entry(vctrl, &p->members, poll_link) {
 			if (!vctrl->io_active) {
 				if (READ_ONCE(vctrl->io_idle))
@@ -540,7 +546,7 @@ static void nvme_mdev_poller_loop(struct nvme_mdev_poller *p,
 				vctrl->io_admin_pending = true;
 
 			/* process the submission queues */
-			if (!vctrl->io_admin_pending) {
+			if (!vctrl->io_admin_pending && !vctrl->io_hold) {
 				ctx->vctrl = vctrl;
 				nvme_mdev_udata_iter_setup(&vctrl->viommu,
 							   &ctx->udatait);
@@ -587,6 +593,9 @@ static void nvme_mdev_poller_loop(struct nvme_mdev_poller *p,
 static bool nvme_mdev_poller_has_work(struct nvme_mdev_poller *p)
 {
 	struct nvme_mdev_vctrl *vctrl;
+
+	if (!list_empty_careful(&p->mbox))
+		return true;
 
 	list_for_each_entry(vctrl, &p->members, poll_link)
 		if (!READ_ONCE(vctrl->io_idle) || vctrl->io_active ||
@@ -684,6 +693,16 @@ void nvme_mdev_poller_del_hq(struct nvme_mdev_poller *p, u16 hqid)
 	WARN_ON(1);
 }
 
+/* how many host queues a poller may have to poll */
+static unsigned int nvme_mdev_io_max_hqs(struct nvme_mdev_hctrl *hctrl)
+{
+#ifdef CONFIG_NVME_MDEV_VFIO_HW_QUEUES
+	return hctrl->sched->nr_pool;
+#else
+	return MAX_HOST_QUEUES;
+#endif
+}
+
 static struct nvme_mdev_poller *
 nvme_mdev_poller_create(struct nvme_mdev_hctrl *hctrl, unsigned int cpu,
 			unsigned int max_hqs)
@@ -705,6 +724,7 @@ nvme_mdev_poller_create(struct nvme_mdev_hctrl *hctrl, unsigned int cpu,
 	p->hctrl = hctrl;
 	p->cpu = cpu;
 	INIT_LIST_HEAD(&p->members);
+	INIT_LIST_HEAD(&p->mbox);
 	mutex_init(&p->park_lock);
 
 	/*TODOLATER: IO: Better thread name*/
@@ -728,7 +748,8 @@ static void nvme_mdev_poller_destroy(struct nvme_mdev_poller *p)
 	int ret;
 
 	WARN_ON(!list_empty(&p->members));
-	WARN_ON(p->nr_hqs);
+	WARN_ON(!list_empty(&p->mbox));
+	nvme_mdev_sched_poller_gone(p);
 	ret = kthread_stop(p->task);
 	WARN_ON(ret);
 	mutex_destroy(&p->park_lock);
@@ -786,8 +807,7 @@ int nvme_mdev_io_create(struct nvme_mdev_vctrl *vctrl, unsigned int cpu)
 		return -EINVAL;
 
 	p = nvme_mdev_poller_create(vctrl->hctrl, cpu,
-				    max_t(unsigned int, MAX_HOST_QUEUES,
-					  vctrl->hctrl->nr_host_queues));
+				    nvme_mdev_io_max_hqs(vctrl->hctrl));
 	if (IS_ERR(p))
 		return PTR_ERR(p);
 
