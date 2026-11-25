@@ -469,6 +469,7 @@ void nvme_mdev_hctrl_hq_mark_lost(struct nvme_mdev_hctrl *hctrl, u16 qid)
 
 /* Submit a IO passthrough command */
 int nvme_mdev_hctrl_hq_submit(struct nvme_mdev_hctrl *hctrl,
+			      struct nvme_mdev_vctrl *vctrl,
 			      struct nvme_mdev_vns *vns,
 			      u16 qid, u32 tag,
 			      struct nvme_command *cmd,
@@ -496,6 +497,7 @@ int nvme_mdev_hctrl_hq_submit(struct nvme_mdev_hctrl *hctrl,
 
 	cmd->common.command_id = cid;
 	iod->tag = tag;
+	iod->vctrl = vctrl;
 	iod->inuse = true;
 
 	ret = nvme_pci_ext_queue_submit(hctrl->nvme_ctrl, qid, cmd);
@@ -540,6 +542,7 @@ int nvme_mdev_hctrl_hq_poll(struct nvme_mdev_hctrl *hctrl,
 			if (!iod->inuse)
 				continue;
 			results[done].tag = iod->tag;
+			results[done].vctrl = iod->vctrl;
 			results[done].status = NVME_SC_ABORT_REQ;
 			done++;
 			nvme_mdev_hw_iod_release(hctrl, iod);
@@ -566,6 +569,7 @@ int nvme_mdev_hctrl_hq_poll(struct nvme_mdev_hctrl *hctrl,
 
 		iod = &hq->iods[cid];
 		results[done].tag = iod->tag;
+		results[done].vctrl = iod->vctrl;
 		results[done].status = le16_to_cpu(cqes[i].status) >> 1;
 		done++;
 
@@ -917,6 +921,7 @@ static struct bio *nvme_mdev_hctrl_dsm(struct nvme_mdev_vns *vns,
 
 /* Submit a IO passthrough command */
 int nvme_mdev_hctrl_hq_submit(struct nvme_mdev_hctrl *hctrl,
+			      struct nvme_mdev_vctrl *vctrl,
 			      struct nvme_mdev_vns *vns,
 			      u16 qid, u32 tag,
 			      struct nvme_command *cmd,
@@ -1012,6 +1017,7 @@ int nvme_mdev_hctrl_hq_submit(struct nvme_mdev_hctrl *hctrl,
 		}
 		mbio = container_of(bio, struct mbio, bio);
 		mbio->tag = tag;
+		mbio->vctrl = vctrl;
 		mbio->status = NVME_STATUS_PENDING;
 		mbio->flush_after = false;
 		mbio->bdev = vns->host_part;
@@ -1054,6 +1060,7 @@ int nvme_mdev_hctrl_hq_submit(struct nvme_mdev_hctrl *hctrl,
 	/* setup our portion of the bio*/
 	mbio = container_of(bio, struct mbio, bio);
 	mbio->tag = tag;
+	mbio->vctrl = vctrl;
 	mbio->status = NVME_STATUS_PENDING;
 	mbio->flush_after = false;
 	mbio->bdev = vns->host_part;
@@ -1103,6 +1110,7 @@ int nvme_mdev_hctrl_hq_poll(struct nvme_mdev_hctrl *hctrl,
 		}
 
 		results[i].tag = mbio->tag;
+		results[i].vctrl = mbio->vctrl;
 		results[i].status = status;
 
 		hwq->inflight--;

@@ -36,13 +36,7 @@ int nvme_mdev_vctrl_bind_iothread(struct nvme_mdev_vctrl *vctrl,
 		return -EINVAL;
 
 	mutex_lock(&vctrl->lock);
-
-	if (cpu == vctrl->iothread_cpu && vctrl->iothread)
-		goto out;
-
-	nvme_mdev_io_free(vctrl);
-	ret = nvme_mdev_io_create(vctrl, cpu);
-out:
+	nvme_mdev_io_set_cpu(vctrl, cpu);
 	mutex_unlock(&vctrl->lock);
 	return ret;
 }
@@ -463,6 +457,7 @@ int nvme_mdev_vctrl_hq_alloc(struct nvme_mdev_vctrl *vctrl)
 		hq->hqid = ret;
 		hq->usecount = 1;
 		list_add_tail(&hq->link, &vctrl->host_hw_queues);
+		nvme_mdev_poller_add_hq(vctrl->poller, hq->hqid);
 	} else {
 		hq->usecount++;
 	}
@@ -481,26 +476,14 @@ void nvme_mdev_vctrl_hq_free(struct nvme_mdev_vctrl *vctrl, u16 hqid)
 		if (hq->hqid == hqid) {
 			if (--hq->usecount > 0)
 				return;
+			if (vctrl->poller)
+				nvme_mdev_poller_del_hq(vctrl->poller, hq->hqid);
 			nvme_mdev_hctrl_hq_free(vctrl->hctrl, hq->hqid);
 			list_del(&hq->link);
 			kfree(hq);
 			return;
 		}
 	WARN_ON(1);
-}
-
-/* get current list of host queues */
-unsigned int nvme_mdev_vctrl_hqs_list(struct nvme_mdev_vctrl *vctrl, u16 *out)
-{
-	struct nvme_mdev_hq *q;
-	unsigned int i = 0;
-
-	list_for_each_entry(q, &vctrl->host_hw_queues, link) {
-		out[i++] = q->hqid;
-		if (WARN_ON(i > MAX_HOST_QUEUES))
-			break;
-	}
-	return i;
 }
 
 /*

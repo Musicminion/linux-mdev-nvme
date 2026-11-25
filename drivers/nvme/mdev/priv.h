@@ -330,11 +330,25 @@ struct nvme_mdev_vctrl {
 	/* removes namespaces whose host block device went away */
 	struct work_struct ns_gc_work;
 
-	/* the IO thread */
-	struct task_struct *iothread;
-	bool iothread_parked;
+	/*
+	 * The I/O thread (io.c): the poller that serves us, and our own one
+	 * (the same, unless we share a poller with other controllers).
+	 */
+	struct nvme_mdev_poller *poller;
+	struct nvme_mdev_poller *own_poller;
+	struct list_head poll_link;	/* in poller->members */
+	bool io_parked;			/* we hold a park reference on it */
 	bool io_idle;
 	ktime_t now;
+
+	/* polling state, only touched by the poller */
+	bool io_active;			/* polling since we were last idle */
+	bool io_admin_pending;		/* drain, then the admin queue */
+	ktime_t last_io_t;
+	ktime_t last_admin_poll_time;
+	unsigned int idle_timeout_ms;
+	unsigned int arb_burst;
+	unsigned int inflight;		/* our commands on host queues */
 
 	/* Settings */
 	unsigned int arb_burst_shift;
@@ -349,6 +363,28 @@ struct nvme_mdev_vctrl {
 	bool vctrl_paused; /* true when the host device paused our IO */
 
 	struct nvme_mdev_perf perf;
+};
+
+/*
+ * A polling I/O thread.  It serves the controllers on its member list
+ * (one, or several sharing it) and polls the host queues on its own list,
+ * where their commands go.  Both lists change only while the thread is
+ * parked, or (the host queues) from the thread itself.
+ */
+struct nvme_mdev_poller {
+	struct nvme_mdev_hctrl *hctrl;
+	struct task_struct *task;
+	unsigned int cpu;
+
+	struct list_head members;	/* nvme_mdev_vctrl.poll_link */
+
+	u16 *hqs;			/* host queue ids */
+	unsigned int nr_hqs;
+	unsigned int max_hqs;
+
+	/* nvme_mdev_poller_park() is counted */
+	struct mutex park_lock;
+	unsigned int park_count;
 };
 
 /* mdev instance type*/
@@ -370,6 +406,7 @@ struct mbio {
 
 	/* tag from the translation (user cid + user qid) */
 	u32 tag;
+	struct nvme_mdev_vctrl *vctrl;	/* whose command it is */
 
 	/* result NVME status, written by the completion handler */
 	u16 status;
@@ -399,6 +436,7 @@ struct hw_mbio_queue {
 
 struct nvme_mdev_hw_iod {
 	u32 tag;			/* (guest sqid << 16) | guest cid */
+	struct nvme_mdev_vctrl *vctrl;	/* whose command it is */
 	bool inuse;
 	unsigned int nr_lists;
 	struct nvme_ext_data_iter *iter;	/* released on completion */
@@ -498,7 +536,6 @@ int nvme_mdev_vctrl_set_shadow_doorbell_supported(struct nvme_mdev_vctrl *vctrl,
 
 int nvme_mdev_vctrl_hq_alloc(struct nvme_mdev_vctrl *vctrl);
 void nvme_mdev_vctrl_hq_free(struct nvme_mdev_vctrl *vctrl, u16 qid);
-unsigned int nvme_mdev_vctrl_hqs_list(struct nvme_mdev_vctrl *vctrl, u16 *out);
 bool nvme_mdev_vctrl_is_dead(struct nvme_mdev_vctrl *vctrl);
 
 void nvme_mdev_vctrl_viommu_unmap(struct nvme_mdev_vctrl *vctrl,
@@ -524,6 +561,7 @@ bool nvme_mdev_hctrl_hq_check_op(struct nvme_mdev_hctrl *hctrl, u8 optcode);
 void nvme_mdev_hctrl_hq_mark_lost(struct nvme_mdev_hctrl *hctrl, u16 qid);
 
 int nvme_mdev_hctrl_hq_submit(struct nvme_mdev_hctrl *hctrl,
+			      struct nvme_mdev_vctrl *vctrl,
 			      struct nvme_mdev_vns *vns,
 			      u16 qid, u32 tag,
 			      struct nvme_command *cmd,
@@ -549,6 +587,12 @@ void nvme_mdev_io_free(struct nvme_mdev_vctrl *vctrl);
 void nvme_mdev_io_pause(struct nvme_mdev_vctrl *vctrl);
 void nvme_mdev_io_resume(struct nvme_mdev_vctrl *vctrl);
 void nvme_mdev_assert_io_not_running(struct nvme_mdev_vctrl *vctrl);
+void nvme_mdev_io_set_cpu(struct nvme_mdev_vctrl *vctrl, unsigned int cpu);
+bool nvme_mdev_io_is_poller(struct nvme_mdev_vctrl *vctrl);
+void nvme_mdev_poller_park(struct nvme_mdev_poller *p);
+void nvme_mdev_poller_unpark(struct nvme_mdev_poller *p);
+void nvme_mdev_poller_add_hq(struct nvme_mdev_poller *p, u16 hqid);
+void nvme_mdev_poller_del_hq(struct nvme_mdev_poller *p, u16 hqid);
 
 /* mmio.c*/
 int nvme_mdev_mmio_create(struct nvme_mdev_vctrl *vctrl);
