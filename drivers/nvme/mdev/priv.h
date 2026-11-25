@@ -69,7 +69,12 @@ struct  nvme_vsq {
 	dma_addr_t iova;
 	bool cont;
 
-	u16 hsq;
+	u16 hsq;	/* the host queue our commands go to */
+
+	/* for the scheduler (sched.c) */
+	u32 gen;	/* changes when the queue is created or deleted */
+	u64 done;	/* commands completed */
+	u16 tail_seen;	/* the guest's tail, when we last looked */
 };
 
 /* virtual completion queue*/
@@ -217,6 +222,22 @@ struct nvme_mdev_user_irq {
 	unsigned int irq_pending_cnt;
 };
 
+/*
+ * LP's QoS classes (sched.c): throughput (throttled), latency, and
+ * deadline: the latency-predictable controllers ("SVM" in the paper)
+ */
+#define NVME_MDEV_QOS_TPT	0
+#define NVME_MDEV_QOS_LAT	1
+#define NVME_MDEV_QOS_DDL	2
+
+enum nvme_mdev_hq_state {
+	NVME_MDEV_HQ_HOME,		/* a 1-N queue */
+	NVME_MDEV_HQ_FREE,		/* 1-1, unused */
+	NVME_MDEV_HQ_RESERVED,		/* 1-1, a bind request is on its way */
+	NVME_MDEV_HQ_BOUND,		/* 1-1, used by one VQ */
+	NVME_MDEV_HQ_DRAINING,		/* 1-1, unbound, commands left */
+};
+
 enum nvme_mdev_irq_mode {
 	NVME_MDEV_IMODE_NONE,
 	NVME_MDEV_IMODE_INTX,
@@ -349,6 +370,13 @@ struct nvme_mdev_vctrl {
 	unsigned int idle_timeout_ms;
 	unsigned int arb_burst;
 	unsigned int inflight;		/* our commands on host queues */
+	bool io_hold;			/* take no commands (sched.c) */
+
+	/* QoS (sched.c): LP's class, latency target, scheduler slot */
+	unsigned int qos;		/* NVME_MDEV_QOS_* */
+	unsigned int qos_val;		/* latency target in us, 0: none */
+	int sched_id;			/* -1: not open */
+	u16 home_hq;			/* our 1-N host queue */
 
 	/* Settings */
 	unsigned int arb_burst_shift;
@@ -385,6 +413,10 @@ struct nvme_mdev_poller {
 	/* nvme_mdev_poller_park() is counted */
 	struct mutex park_lock;
 	unsigned int park_count;
+
+	/* requests from the scheduler, under its lock (sched.c) */
+	struct list_head mbox;
+	unsigned int nr_draining;	/* 1-1 queues to give back */
 };
 
 /* mdev instance type*/
@@ -452,6 +484,63 @@ struct nvme_mdev_hw_queue {
 	unsigned int nr_free;
 	u16 *free_cids;			/* stack of free command ids */
 	struct nvme_mdev_hw_iod *iods;	/* indexed by command id */
+
+	/* in the scheduler's pool, under its lock (sched.c) */
+	bool one2one;			/* a 1-1 queue, else 1-N (home) */
+	enum nvme_mdev_hq_state state;	/* of a 1-1 queue */
+	bool draining;			/* owner gives it back when empty */
+	struct nvme_mdev_poller *owner;	/* polls it */
+	unsigned int client;		/* 1-1: bound to this VQ */
+	u16 vqid;
+	unsigned int users;		/* 1-N: controllers at home here */
+};
+
+#define NVME_MDEV_SCHED_MAX_CLIENTS	64
+
+struct nvme_mdev_sched_client;
+
+/* a request to the poller of a client: move a VQ to another host queue */
+struct nvme_mdev_sched_op {
+	struct list_head link;		/* in poller->mbox */
+	struct nvme_mdev_sched_client *client;
+	bool queued;
+	bool bind;			/* to a 1-1 queue, else back home */
+	u16 vqid;
+	u32 gen;			/* of the VQ when asked */
+	u16 hqid;
+};
+
+struct nvme_mdev_sched_client {
+	struct nvme_mdev_vctrl *vctrl;	/* NULL: free slot */
+	struct nvme_mdev_poller *poller;
+	unsigned int epoch;		/* changes when the slot is reused */
+	u64 done_snap[MAX_VIRTUAL_QUEUES];
+	struct nvme_mdev_sched_op ops[MAX_VIRTUAL_QUEUES];
+};
+
+struct nvme_mdev_sched_unit;
+
+struct nvme_mdev_sched {
+	struct nvme_mdev_hctrl *hctrl;
+	struct mutex mutex;		/* the clients, the plan */
+	spinlock_t lock;		/* host queue states, requests */
+	struct nvme_mdev_sched_client clients[NVME_MDEV_SCHED_MAX_CLIENTS];
+
+	u16 *pool;			/* host queue ids, homes first */
+	unsigned int nr_pool;
+	unsigned int nr_home;
+
+	struct task_struct *task;
+	wait_queue_head_t wq;
+	bool kick;
+	u32 period;
+
+	/* the VQs as weighed in the last period, heaviest first */
+	struct nvme_mdev_sched_unit *units;
+	unsigned int nr_units;
+
+	u64 nr_binds;
+	u64 nr_unbinds;
 };
 #endif
 
@@ -487,6 +576,7 @@ struct nvme_mdev_hctrl {
 	struct nvme_ctrl *nvme_ctrl;
 	struct dma_pool *prp_pool;
 	struct xarray hw_queues;	/* host qid -> nvme_mdev_hw_queue */
+	struct nvme_mdev_sched *sched;	/* the pool and its scheduler */
 #else
 	struct hw_mbio_queue *hw_queues[MDEV_NVME_NUM_BIO_QUEUES];
 #endif
@@ -534,8 +624,8 @@ int nvme_mdev_vctrl_bind_iothread(struct nvme_mdev_vctrl *vctrl,
 int nvme_mdev_vctrl_set_shadow_doorbell_supported(struct nvme_mdev_vctrl *vctrl,
 						  bool enable);
 
-int nvme_mdev_vctrl_hq_alloc(struct nvme_mdev_vctrl *vctrl);
-void nvme_mdev_vctrl_hq_free(struct nvme_mdev_vctrl *vctrl, u16 qid);
+int nvme_mdev_vctrl_hq_alloc(struct nvme_mdev_vctrl *vctrl, u16 qid);
+void nvme_mdev_vctrl_hq_free(struct nvme_mdev_vctrl *vctrl, u16 qid, u16 hqid);
 bool nvme_mdev_vctrl_is_dead(struct nvme_mdev_vctrl *vctrl);
 
 void nvme_mdev_vctrl_viommu_unmap(struct nvme_mdev_vctrl *vctrl,
@@ -575,6 +665,26 @@ int nvme_mdev_hctrl_hq_poll(struct nvme_mdev_hctrl *hctrl,
 int nvme_mdev_hctrl_check_bdev(struct nvme_mdev_hctrl *hctrl,
 			       struct block_device *bdev,
 			       u32 *host_nsid, unsigned int *lba_shift);
+
+void nvme_mdev_hctrl_hq_orphan(struct nvme_mdev_hctrl *hctrl, u16 qid,
+			       struct nvme_mdev_vctrl *vctrl);
+
+/* sched.c */
+#ifdef CONFIG_NVME_MDEV_VFIO_HW_QUEUES
+int nvme_mdev_sched_create(struct nvme_mdev_hctrl *hctrl);
+void nvme_mdev_sched_destroy(struct nvme_mdev_hctrl *hctrl);
+int nvme_mdev_sched_open(struct nvme_mdev_vctrl *vctrl);
+void nvme_mdev_sched_release(struct nvme_mdev_vctrl *vctrl);
+u16 nvme_mdev_sched_vq_create(struct nvme_mdev_vctrl *vctrl, u16 qid);
+void nvme_mdev_sched_vq_delete(struct nvme_mdev_vctrl *vctrl, u16 qid,
+			       u16 hsq);
+void nvme_mdev_sched_poll(struct nvme_mdev_poller *p);
+void nvme_mdev_sched_poller_gone(struct nvme_mdev_poller *p);
+int nvme_mdev_sched_show(struct nvme_mdev_vctrl *vctrl, char *buf);
+#else
+static inline void nvme_mdev_sched_poll(struct nvme_mdev_poller *p) {}
+static inline void nvme_mdev_sched_poller_gone(struct nvme_mdev_poller *p) {}
+#endif
 
 /* instance.c */
 extern struct mdev_driver nvme_mdev_driver;

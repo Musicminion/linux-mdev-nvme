@@ -74,11 +74,16 @@ static struct nvme_mdev_hctrl *mtype_to_hctrl(struct mdev_type *mtype)
 
 unsigned int nvme_mdev_type_get_available(struct mdev_type *mtype)
 {
+#ifdef CONFIG_NVME_MDEV_VFIO_HW_QUEUES
+	/* LP queue pool: an instance takes one scheduler slot (sched.c) */
+	return nvme_mdev_hctrl_hqs_available(mtype_to_hctrl(mtype));
+#else
 	struct nvme_mdev_inst_type *type =
 		container_of(mtype, struct nvme_mdev_inst_type, type);
 
 	return nvme_mdev_hctrl_hqs_available(mtype_to_hctrl(mtype)) /
 		type->max_hw_queues;
+#endif
 }
 
 ssize_t nvme_mdev_type_show_description(struct mdev_type *mtype, char *buf)
@@ -119,6 +124,7 @@ static void nvme_mdev_hctrl_free(struct kref *ref)
 		container_of(ref, struct nvme_mdev_hctrl, ref);
 
 #ifdef CONFIG_NVME_MDEV_VFIO_HW_QUEUES
+	nvme_mdev_sched_destroy(hctrl);
 	WARN_ON(!xa_empty(&hctrl->hw_queues));
 	xa_destroy(&hctrl->hw_queues);
 	dma_pool_destroy(hctrl->prp_pool);
@@ -467,6 +473,23 @@ void nvme_mdev_hctrl_hq_mark_lost(struct nvme_mdev_hctrl *hctrl, u16 qid)
 		hq->lost = true;
 }
 
+/*
+ * The commands of @vctrl on this queue have nobody to complete to any
+ * more (the device is closed): their completions are dropped.
+ */
+void nvme_mdev_hctrl_hq_orphan(struct nvme_mdev_hctrl *hctrl, u16 qid,
+			       struct nvme_mdev_vctrl *vctrl)
+{
+	struct nvme_mdev_hw_queue *hq = xa_load(&hctrl->hw_queues, qid);
+	u16 cid;
+
+	if (!hq || !hq->inflight)
+		return;
+	for (cid = 0; cid < hq->depth; cid++)
+		if (hq->iods[cid].inuse && hq->iods[cid].vctrl == vctrl)
+			hq->iods[cid].vctrl = NULL;
+}
+
 /* Submit a IO passthrough command */
 int nvme_mdev_hctrl_hq_submit(struct nvme_mdev_hctrl *hctrl,
 			      struct nvme_mdev_vctrl *vctrl,
@@ -649,6 +672,12 @@ static void nvme_mdev_hctrl_add(struct nvme_ctrl *ctrl)
 	if (!hctrl->prp_pool)
 		goto error;
 
+	/* LP: all of our host queues form a pool (sched.c) */
+	if (nvme_mdev_sched_create(hctrl))
+		goto error;
+	/* instances: one scheduler slot each, the type's queue count is moot */
+	hctrl->nr_host_queues = NVME_MDEV_SCHED_MAX_CLIENTS;
+
 	if (nvme_mdev_hctrl_register(hctrl, ctrl->dev))
 		goto error;
 	return;
@@ -665,11 +694,16 @@ error:
 static void nvme_mdev_hctrl_restart(struct nvme_mdev_hctrl *hctrl)
 {
 	struct nvme_mdev_vctrl *vctrl;
+	struct nvme_mdev_hw_queue *hq;
+	unsigned long qid;
 
 	mutex_lock(&nvme_mdev_vctrl_list_mutex);
 	list_for_each_entry(vctrl, &nvme_mdev_vctrl_list, link)
 		if (vctrl->hctrl == hctrl)
 			nvme_mdev_vctrl_pause(vctrl);
+	/* the I/O threads are parked: the commands on the queues are gone */
+	xa_for_each(&hctrl->hw_queues, qid, hq)
+		nvme_mdev_hctrl_hq_mark_lost(hctrl, qid);
 	list_for_each_entry(vctrl, &nvme_mdev_vctrl_list, link)
 		if (vctrl->hctrl == hctrl)
 			nvme_mdev_vctrl_host_restart(vctrl);
@@ -843,6 +877,19 @@ void nvme_mdev_hctrl_hq_free(struct nvme_mdev_hctrl *hctrl, u16 qid)
 void nvme_mdev_hctrl_hq_mark_lost(struct nvme_mdev_hctrl *hctrl, u16 qid)
 {
 	/* the block layer handles host controller resets itself */
+}
+
+void nvme_mdev_hctrl_hq_orphan(struct nvme_mdev_hctrl *hctrl, u16 qid,
+			       struct nvme_mdev_vctrl *vctrl)
+{
+	struct hw_mbio_queue *hwq = hctrl->hw_queues[qid - 1];
+	struct mbio *mbio;
+
+	if (!hwq)
+		return;
+	list_for_each_entry(mbio, &hwq->bios_in_flight, link)
+		if (mbio->vctrl == vctrl)
+			mbio->vctrl = NULL;
 }
 
 /*

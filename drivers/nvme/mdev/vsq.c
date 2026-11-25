@@ -27,13 +27,15 @@ int nvme_mdev_vsq_init(struct nvme_mdev_vctrl *vctrl,
 	q->vcq = &vctrl->vcqs[cqid];
 	q->data = NULL;
 	q->hsq = 0;
+	q->tail_seen = 0;
+	q->gen++;
 
 	ret = nvme_mdev_vsq_viommu_update(&vctrl->viommu, q);
 	if (ret && (ret != -EFAULT))
 		return ret;
 
 	if (qid > 0) {
-		ret = nvme_mdev_vctrl_hq_alloc(vctrl);
+		ret = nvme_mdev_vctrl_hq_alloc(vctrl, qid);
 		if (ret < 0) {
 			vunmap(q->data);
 			return ret;
@@ -82,12 +84,13 @@ void nvme_mdev_vsq_delete(struct nvme_mdev_vctrl *vctrl, u16 qid)
 		vunmap(q->data);
 	q->data = NULL;
 
+	clear_bit(qid, vctrl->vsq_en);
+	q->gen++;
+
 	if (q->hsq) {
-		nvme_mdev_vctrl_hq_free(vctrl, q->hsq);
+		nvme_mdev_vctrl_hq_free(vctrl, qid, q->hsq);
 		q->hsq = 0;
 	}
-
-	clear_bit(qid, vctrl->vsq_en);
 }
 
 /* Move queue head one item forward */
@@ -107,6 +110,7 @@ bool nvme_mdev_vsq_has_data(struct nvme_mdev_vctrl *vctrl,
 		return false;
 
 	tail = le32_to_cpu(vctrl->mmio.dbs[q->qid].sqt);
+	WRITE_ONCE(q->tail_seen, tail);
 
 	if  (tail == q->head)
 		return false;
@@ -178,6 +182,7 @@ void nvme_mdev_vsq_cmd_done_io(struct nvme_mdev_vctrl *vctrl,
 	struct nvme_vsq *q = &vctrl->vsqs[sqid];
 
 	nvme_mdev_vcq_write_io(vctrl, q->vcq, q->head, q->qid, cid, status);
+	WRITE_ONCE(q->done, q->done + 1);
 }
 
 /* complete a command (ADMIN version)*/
