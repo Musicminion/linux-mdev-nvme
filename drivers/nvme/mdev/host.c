@@ -494,7 +494,7 @@ void nvme_mdev_hctrl_hq_orphan(struct nvme_mdev_hctrl *hctrl, u16 qid,
 int nvme_mdev_hctrl_hq_submit(struct nvme_mdev_hctrl *hctrl,
 			      struct nvme_mdev_vctrl *vctrl,
 			      struct nvme_mdev_vns *vns,
-			      u16 qid, u32 tag,
+			      u16 qid, u32 tag, u64 t_fetch,
 			      struct nvme_command *cmd,
 			      struct nvme_ext_data_iter *datait)
 {
@@ -521,6 +521,7 @@ int nvme_mdev_hctrl_hq_submit(struct nvme_mdev_hctrl *hctrl,
 	cmd->common.command_id = cid;
 	iod->tag = tag;
 	iod->vctrl = vctrl;
+	iod->t_fetch = t_fetch;
 	iod->inuse = true;
 
 	ret = nvme_pci_ext_queue_submit(hctrl->nvme_ctrl, qid, cmd);
@@ -566,6 +567,7 @@ int nvme_mdev_hctrl_hq_poll(struct nvme_mdev_hctrl *hctrl,
 				continue;
 			results[done].tag = iod->tag;
 			results[done].vctrl = iod->vctrl;
+			results[done].t_fetch = iod->t_fetch;
 			results[done].status = NVME_SC_ABORT_REQ;
 			done++;
 			nvme_mdev_hw_iod_release(hctrl, iod);
@@ -593,6 +595,7 @@ int nvme_mdev_hctrl_hq_poll(struct nvme_mdev_hctrl *hctrl,
 		iod = &hq->iods[cid];
 		results[done].tag = iod->tag;
 		results[done].vctrl = iod->vctrl;
+		results[done].t_fetch = iod->t_fetch;
 		results[done].status = le16_to_cpu(cqes[i].status) >> 1;
 		done++;
 
@@ -970,7 +973,7 @@ static struct bio *nvme_mdev_hctrl_dsm(struct nvme_mdev_vns *vns,
 int nvme_mdev_hctrl_hq_submit(struct nvme_mdev_hctrl *hctrl,
 			      struct nvme_mdev_vctrl *vctrl,
 			      struct nvme_mdev_vns *vns,
-			      u16 qid, u32 tag,
+			      u16 qid, u32 tag, u64 t_fetch,
 			      struct nvme_command *cmd,
 			      struct nvme_ext_data_iter *datait)
 {
@@ -1065,6 +1068,7 @@ int nvme_mdev_hctrl_hq_submit(struct nvme_mdev_hctrl *hctrl,
 		mbio = container_of(bio, struct mbio, bio);
 		mbio->tag = tag;
 		mbio->vctrl = vctrl;
+		mbio->t_fetch = t_fetch;
 		mbio->status = NVME_STATUS_PENDING;
 		mbio->flush_after = false;
 		mbio->bdev = vns->host_part;
@@ -1108,6 +1112,7 @@ int nvme_mdev_hctrl_hq_submit(struct nvme_mdev_hctrl *hctrl,
 	mbio = container_of(bio, struct mbio, bio);
 	mbio->tag = tag;
 	mbio->vctrl = vctrl;
+	mbio->t_fetch = t_fetch;
 	mbio->status = NVME_STATUS_PENDING;
 	mbio->flush_after = false;
 	mbio->bdev = vns->host_part;
@@ -1158,6 +1163,7 @@ int nvme_mdev_hctrl_hq_poll(struct nvme_mdev_hctrl *hctrl,
 
 		results[i].tag = mbio->tag;
 		results[i].vctrl = mbio->vctrl;
+		results[i].t_fetch = mbio->t_fetch;
 		results[i].status = status;
 
 		hwq->inflight--;

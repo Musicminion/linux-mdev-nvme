@@ -687,7 +687,7 @@ static ssize_t qos_store(struct device *dev, struct device_attribute *attr,
 		return ret;
 	if (val > NVME_MDEV_QOS_DDL)
 		return -EINVAL;
-	WRITE_ONCE(vctrl->qos, val);
+	nvme_mdev_sched_set_qos(vctrl, val);
 	return count;
 }
 

@@ -254,6 +254,14 @@ static bool nvme_mdev_io_process_sq(struct io_ctx *ctx, u16 sqid)
 	u16 ucid;
 	int ret;
 	unsigned long long c1, c2;
+	u64 t_fetch;
+
+	/* LP: a throughput controller over its share of this period */
+	if (nvme_mdev_sched_throttled(vctrl)) {
+		if (nvme_mdev_vsq_has_data(vctrl, vsq))
+			vctrl->throttled++;
+		return false;
+	}
 
 	c1 = nvme_mdev_cycles();
 
@@ -266,6 +274,7 @@ static bool nvme_mdev_io_process_sq(struct io_ctx *ctx, u16 sqid)
 	/* read the command */
 	if (!nvme_mdev_vsq_get_cmd(vctrl, vsq, &ctx->in_cmd))
 		return false;
+	t_fetch = ktime_get_ns();
 	ctx->in = &ctx->in_cmd;
 	ucid = le16_to_cpu(ctx->in->common.command_id);
 
@@ -284,6 +293,7 @@ static bool nvme_mdev_io_process_sq(struct io_ctx *ctx, u16 sqid)
 					ctx->ns,
 					vsq->hsq,
 					(((u32)vsq->qid) << 16) | ((u32)ucid),
+					t_fetch,
 					&ctx->out,
 					ctx->kdatait);
 	if (ret) {
@@ -296,6 +306,7 @@ static bool nvme_mdev_io_process_sq(struct io_ctx *ctx, u16 sqid)
 		nvme_mdev_vsq_cmd_done_io(vctrl, sqid, ucid, ret);
 	} else {
 		vctrl->inflight++;
+		nvme_mdev_sched_started(vctrl);
 	}
 
 	c2 = nvme_mdev_cycles();
@@ -316,6 +327,7 @@ static int nvme_mdev_io_process_hwq(struct nvme_mdev_poller *p, u16 hwq,
 {
 	struct nvme_ext_cmd_result res[16];
 	unsigned long long c1, c2;
+	u64 t_done;
 	int n, i;
 
 	c1 = nvme_mdev_cycles();
@@ -325,6 +337,7 @@ static int nvme_mdev_io_process_hwq(struct nvme_mdev_poller *p, u16 hwq,
 		return n;
 
 	c2 = nvme_mdev_cycles();
+	t_done = ktime_get_ns();
 
 	for (i = 0; i < n; i++) {
 		struct nvme_mdev_vctrl *vctrl = res[i].vctrl;
@@ -350,6 +363,12 @@ static int nvme_mdev_io_process_hwq(struct nvme_mdev_poller *p, u16 hwq,
 
 		vctrl->now = now;
 		nvme_mdev_vsq_cmd_done_io(vctrl, qid, cid, status);
+
+		/* LP's probe */
+		u64_stats_update_begin(&vctrl->lat_sync);
+		vctrl->lat_sum_ns += t_done - res[i].t_fetch;
+		vctrl->lat_cnt++;
+		u64_stats_update_end(&vctrl->lat_sync);
 
 		if (!WARN_ON_ONCE(!vctrl->inflight))
 			vctrl->inflight--;
