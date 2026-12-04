@@ -149,7 +149,7 @@ static int nvme_mdev_adm_handle_id_cntrl(struct adm_ctx *ctx)
 	// SGL Support
 	id->sgls = 0;
 	// NVM Subsystem NVMe Qualified Name
-	strncpy(id->subnqn, ctx->vctrl->subnqn, sizeof(id->subnqn));
+	strscpy_pad(id->subnqn, ctx->vctrl->subnqn, sizeof(id->subnqn));
 
 	/******************Power state descriptors ***********************/
 	store_le16(&id->psd[0].max_power, 0x9c4); // dummy
