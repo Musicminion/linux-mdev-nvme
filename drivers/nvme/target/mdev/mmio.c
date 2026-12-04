@@ -260,28 +260,32 @@ static int nvme_mdev_mmio_bar_access(struct nvme_mdev_vctrl *vctrl,
 		}
 
 		oldval = vctrl->mmio.cc;
-		vctrl->mmio.cc = val;
 
-		/* drop if reserved bits set */
-		if (vctrl->mmio.cc & 0xFF00000E) {
+		/* drop if reserved bits set: the write has no effect */
+		if (val & 0xFF00000E) {
 			_DBG(vctrl,
 			     "MMIO: reserved bits of CC set - fatal error\n");
 			nvme_mdev_mmio_fatal_error(vctrl);
 			goto drop;
 		}
 
-		/* CSS(command set),MPS(memory page size),AMS(queue arbitration)
-		 * must not be changed while controller is running
+		/*
+		 * CSS (command set), MPS (memory page size) and AMS (queue
+		 * arbitration) must not change while the controller is running.
+		 * A write that clears CC.EN resets the controller, whatever
+		 * else it changes: that is how the host recovers from a fatal
+		 * error, which leaves CSTS.RDY set.
 		 */
-		if (vctrl->mmio.csts & NVME_CSTS_RDY) {
-			if ((vctrl->mmio.cc & 0x3FF0) != (oldval & 0x3FF0)) {
-				_DBG(vctrl,
-				     "MMIO: attempt to change setting bits of CC while CC.EN=1 - fatal error\n");
-
-				nvme_mdev_mmio_fatal_error(vctrl);
-				goto drop;
-			}
+		if ((vctrl->mmio.csts & NVME_CSTS_RDY) &&
+		    (val & NVME_CC_ENABLE) &&
+		    (val & 0x3FF0) != (oldval & 0x3FF0)) {
+			_DBG(vctrl,
+			     "MMIO: attempt to change setting bits of CC while CC.EN=1 - fatal error\n");
+			nvme_mdev_mmio_fatal_error(vctrl);
+			goto drop;
 		}
+
+		vctrl->mmio.cc = val;
 
 		if ((vctrl->mmio.cc & NVME_CC_SHN_MASK) != NVME_CC_SHN_NONE) {
 			_DBG(vctrl, "MMIO: CC.SHN != 0 - shutdown\n");
