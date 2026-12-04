@@ -385,12 +385,12 @@ static int nvme_mdev_io_process_hwq(struct nvme_mdev_poller *p, u16 hwq,
 static bool nvme_mdev_io_host_gone(struct nvme_mdev_vctrl *vctrl)
 {
 	/*
-	 * Nothing to wait for if the guest killed the controller, or
-	 * the host is resetting its controller (the outstanding
-	 * commands are completed as aborted once it is back).
+	 * Nothing to wait for if the host is resetting its controller
+	 * (the outstanding commands are completed as aborted once it
+	 * is back).  A controller the guest killed waits like any other:
+	 * its completions must not reach queues it deleted meanwhile.
 	 */
-	return nvme_mdev_vctrl_is_dead(vctrl) ||
-	       READ_ONCE(vctrl->hctrl->host_stopped);
+	return READ_ONCE(vctrl->hctrl->host_stopped);
 }
 
 /* A member starts polling (again) */
