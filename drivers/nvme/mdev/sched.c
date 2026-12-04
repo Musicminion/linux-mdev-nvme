@@ -257,11 +257,16 @@ void nvme_mdev_sched_poll(struct nvme_mdev_poller *p)
 	struct nvme_mdev_vctrl *vctrl;
 	unsigned int i;
 
-	if (list_empty_careful(&p->mbox) && !p->nr_draining)
+	/*
+	 * A member held for a request that the period took back is let go
+	 * here too: the mbox may be empty by then.
+	 */
+	if (list_empty_careful(&p->mbox) && !p->nr_draining && !p->holding)
 		return;
 
 	spin_lock(&s->lock);
 
+	p->holding = false;
 	list_for_each_entry(vctrl, &p->members, poll_link)
 		vctrl->io_hold = false;
 
@@ -271,6 +276,7 @@ void nvme_mdev_sched_poll(struct nvme_mdev_poller *p)
 		/* LP-base: the controller's I/O stops until it drained */
 		if (sched_switch == 0 && c->vctrl->inflight) {
 			c->vctrl->io_hold = true;
+			p->holding = true;
 			continue;
 		}
 		list_del_init(&op->link);

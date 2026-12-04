@@ -428,6 +428,7 @@ struct nvme_mdev_poller {
 	/* requests from the scheduler, under its lock (sched.c) */
 	struct list_head mbox;
 	unsigned int nr_draining;	/* 1-1 queues to give back */
+	bool holding;			/* a member's io_hold is set (ours) */
 };
 
 /* mdev instance type*/
