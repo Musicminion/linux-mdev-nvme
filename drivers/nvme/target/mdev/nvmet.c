@@ -88,7 +88,7 @@ static void nvme_mdev_nvmet_queue_response(struct nvmet_req *req)
 	 * Event Requests) complete later, from nvmet's work items.
 	 */
 	if (llist_add(&iod->done, &vctrl->adm_done))
-		queue_work(system_wq, &vctrl->adm_done_work);
+		queue_work(system_percpu_wq, &vctrl->adm_done_work);
 }
 
 /* Complete a command that nvmet didn't execute */
@@ -643,7 +643,7 @@ static void nvme_mdev_nvmet_op_delete_ctrl(struct nvmet_ctrl *tctrl)
 	if (READ_ONCE(vctrl->tctrl) != tctrl)
 		return;
 	set_bit(NVME_MDEV_NVMET_DELETE, &vctrl->nvmet_flags);
-	queue_work(system_wq, &vctrl->nvmet_delete_work);
+	queue_work(system_percpu_wq, &vctrl->nvmet_delete_work);
 }
 
 static void nvme_mdev_nvmet_delete_work(struct work_struct *work)
