@@ -21,11 +21,6 @@ DEFINE_MUTEX(nvme_mdev_vctrl_list_mutex);
 
 static const struct vfio_device_ops nvme_mdev_vfio_ops;
 
-struct mdev_nvme_vfio_region_info {
-	struct vfio_region_info base;
-	struct vfio_region_info_cap_sparse_mmap mmap_cap;
-};
-
 /* Called from vfio_alloc_device(): create the virtual controller */
 static int nvme_mdev_ops_init(struct vfio_device *vdev)
 {
@@ -348,67 +343,39 @@ static int nvme_mdev_ioctl_get_info(struct nvme_mdev_vctrl *vctrl,
 	return 0;
 }
 
-/* VFIO_DEVICE_GET_REGION_INFO ioctl implementation*/
-static int nvme_mdev_ioctl_get_reg_info(struct nvme_mdev_vctrl *vctrl,
-					void __user *arg)
+/*
+ * VFIO_DEVICE_GET_REGION_INFO: the VFIO core copies the argument in and
+ * out, checks argsz and places the capability chain.  The mmap()able part
+ * of a region (the doorbells of BAR0) is a sparse mmap capability.
+ */
+static int nvme_mdev_ops_get_region_info(struct vfio_device *vdev,
+					 struct vfio_region_info *info,
+					 struct vfio_info_cap *caps)
 {
+	struct nvme_mdev_vctrl *vctrl = vdev_to_vctrl(vdev);
 	struct nvme_mdev_io_region *region;
-	struct mdev_nvme_vfio_region_info *info;
-	unsigned long minsz, outsz, maxsz;
-	int ret = 0;
+	DEFINE_RAW_FLEX(struct vfio_region_info_cap_sparse_mmap, sparse,
+			areas, 1);
 
-	minsz = offsetofend(struct vfio_region_info, offset);
-	maxsz = sizeof(struct mdev_nvme_vfio_region_info) +
-				sizeof(struct vfio_region_sparse_mmap_area);
+	if (info->index >= VFIO_PCI_NUM_REGIONS)
+		return -EINVAL;
 
-	info = kzalloc(maxsz, GFP_KERNEL);
-	if (!info)
-		return -ENOMEM;
+	region = &vctrl->regions[info->index];
+	info->offset = REGION_TO_OFFSET(info->index);
+	info->size = region->size;
+	info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
 
-	if (copy_from_user(info, arg, minsz)) {
-		ret = -EFAULT;
-		goto out;
-	}
+	if (!region->mmap_ops)
+		return 0;
 
-	outsz = info->base.argsz;
-	if (outsz < minsz || outsz > maxsz) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	if (info->base.index >= VFIO_PCI_NUM_REGIONS) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	region = &vctrl->regions[info->base.index];
-	info->base.offset = REGION_TO_OFFSET(info->base.index);
-	info->base.argsz = maxsz;
-	info->base.size = region->size;
-
-	info->base.flags = VFIO_REGION_INFO_FLAG_READ |
-				VFIO_REGION_INFO_FLAG_WRITE;
-
-	if (region->mmap_ops) {
-		info->base.flags |= (VFIO_REGION_INFO_FLAG_MMAP |
-						VFIO_REGION_INFO_FLAG_CAPS);
-
-		info->base.cap_offset =
-			offsetof(struct mdev_nvme_vfio_region_info, mmap_cap);
-
-		info->mmap_cap.header.id = VFIO_REGION_INFO_CAP_SPARSE_MMAP;
-		info->mmap_cap.header.version = 1;
-		info->mmap_cap.header.next = 0;
-		info->mmap_cap.nr_areas = 1;
-		info->mmap_cap.areas[0].offset = region->mmap_area_start;
-		info->mmap_cap.areas[0].size = region->mmap_area_size;
-	}
-
-	if (copy_to_user(arg, info, outsz))
-		ret = -EFAULT;
-out:
-	kfree(info);
-	return ret;
+	info->flags |= VFIO_REGION_INFO_FLAG_MMAP;
+	sparse->header.id = VFIO_REGION_INFO_CAP_SPARSE_MMAP;
+	sparse->header.version = 1;
+	sparse->nr_areas = 1;
+	sparse->areas[0].offset = region->mmap_area_start;
+	sparse->areas[0].size = region->mmap_area_size;
+	return vfio_info_add_capability(caps, &sparse->header,
+					__struct_size(sparse));
 }
 
 /* VFIO_DEVICE_GET_IRQ_INFO ioctl implementation */
@@ -497,8 +464,6 @@ static long nvme_mdev_ops_ioctl(struct vfio_device *vdev, unsigned int cmd,
 	switch (cmd) {
 	case VFIO_DEVICE_GET_INFO:
 		return nvme_mdev_ioctl_get_info(vctrl, (void __user *)arg);
-	case VFIO_DEVICE_GET_REGION_INFO:
-		return nvme_mdev_ioctl_get_reg_info(vctrl, (void __user *)arg);
 	case VFIO_DEVICE_GET_IRQ_INFO:
 		return nvme_mdev_ioctl_get_irq_info(vctrl, (void __user *)arg);
 	case VFIO_DEVICE_SET_IRQS:
@@ -782,6 +747,7 @@ static const struct vfio_device_ops nvme_mdev_vfio_ops = {
 	.read			= nvme_mdev_ops_read,
 	.write			= nvme_mdev_ops_write,
 	.ioctl			= nvme_mdev_ops_ioctl,
+	.get_region_info_caps	= nvme_mdev_ops_get_region_info,
 	.mmap			= nvme_mdev_ops_mmap,
 	.request		= nvme_mdev_ops_request,
 	.dma_unmap		= nvme_mdev_ops_dma_unmap,
