@@ -419,12 +419,13 @@ static void nvme_mdev_io_polling_loop(struct io_ctx *ctx)
 		vctrl->now = ktime_get();
 
 		/*
-		 * Nothing to wait for if the guest killed the controller, or
-		 * the host is resetting its controller (the outstanding
-		 * commands are completed as aborted once it is back).
+		 * Nothing to wait for if the host is resetting its controller
+		 * (the outstanding commands are completed as aborted once it
+		 * is back).  A controller the guest killed waits like any
+		 * other: the device may still use the PRP lists, and the host
+		 * queues go to their next user once we free them.
 		 */
-		if (nvme_mdev_vctrl_is_dead(vctrl) ||
-		    READ_ONCE(ctx->hctrl->host_stopped)) {
+		if (READ_ONCE(ctx->hctrl->host_stopped)) {
 			idle = false;
 			break;
 		}
